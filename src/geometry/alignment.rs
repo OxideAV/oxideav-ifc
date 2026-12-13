@@ -22,7 +22,7 @@
 //! |---|---|
 //! | `IfcLine` | `0` |
 //! | `IfcCircle(Radius)` | `1 / Radius` (the circle's sense is anti-clockwise) |
-//! | `IfcClothoid(ClothoidConstant A)` | `s / (A·|A|)` — linear in `s`, zero at the spiral's origin, `A² = R·L`; a negative constant turns right |
+//! | `IfcClothoid(ClothoidConstant A)` | `s / (A·\|A\|)` — linear in `s`, zero at the spiral's origin, `A² = R·L`; a negative constant turns right |
 //! | `IfcCosineSpiral(CosineTerm, ConstantTerm)` | `1/ConstantTerm + cos(π·s / L) / CosineTerm`, `L` the segment length |
 //!
 //! The clothoid and cosine rows are this crate's reading of the two
