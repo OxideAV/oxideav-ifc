@@ -906,7 +906,14 @@ other ISO 10303 readers (the STEP AP203 / AP214 / AP242 reader
   revolution / linear extrusion of a sampled 3-D curve, offset surface;
   `point_at` / `inverse` / `normal_at`; refinement density from
   `with_chordal_tolerance(tol, max_angle, size_hint)` or explicit
-  `with_param_steps`.
+  `with_param_steps`. The tolerance bounds the distance between mesh
+  and surface, also where the surface curves both ways (each step of a
+  sphere, torus or B-spline patch gets half of it): a face's volume is
+  within `tol` × its area, and a quarter of the tolerance gives a
+  quarter of the error. Without it the steps are fixed — 7.5° of an
+  angular parameter, a chord error of 0.21 % of the radius on a
+  cylinder and twice that on a sphere, whose solid is then 0.7 % short
+  in volume.
 * `FaceMesher` — shared vertex pool + triangles: `add_planar_face`,
   `add_surface_face` (boundary loops inverted into parameter space,
   clipped to the fundamental domain, triangulated and refined),
@@ -916,8 +923,16 @@ other ISO 10303 readers (the STEP AP203 / AP214 / AP242 reader
   refused, and the mesh area of a curved face stays within the chord
   error of the steps however finely or unevenly its loops are sampled
   (30 000 points on a cylinder: 7 ms, n − 2 triangles). Loops that
-  bound no region are an error: a loop crossing itself, a hole outside
-  the outer loop or across it, overlapping holes.
+  bound no region are an error: a loop crossing itself or collapsed
+  onto a line, a hole outside the outer loop or across it (also across
+  a seam), overlapping holes, loops that claim a part of the surface
+  twice. Two rings around a cylinder bound the band between them
+  whichever way each is wound; more rings wound alike are refused.
+  Refining a curved face costs time by the triangle (0.2–0.9 µs), which
+  the boundary does not bound: `set_face_limits(FaceLimits::new()
+  .with_max_triangles(n))` stops it (200 000 by default), and
+  `last_face()` reports the triangles a face came to and whether it was
+  refined to the surface's steps.
 * `triangulate_polygon` — triangulation of a 2-D polygon with holes in
   `O(n log n)` for any shape: constrained Delaunay wherever that takes
   linear time (every ordinary face), a sweep-line triangulation with
