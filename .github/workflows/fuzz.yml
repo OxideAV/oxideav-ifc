@@ -4,9 +4,11 @@ name: Fuzz
 # workflow auto-discovers the targets from fuzz/fuzz_targets/*.rs and
 # splits the 30-minute total budget evenly across them. Current
 # targets: tessellate (every instance of an arbitrary STEP file through
-# the Phase-3 geometry extractor) and mesh_boolean (hostile operand
+# the Phase-3 geometry extractor), mesh_boolean (hostile operand
 # pairs through the mesh–mesh Boolean evaluator, with the partition
-# identity asserted on well-formed boxes).
+# identity asserted on well-formed boxes) and triangulate (ring sets on
+# an integer grid through the polygon triangulator, the sweep-line and
+# Delaunay paths checked against each other exactly).
 
 on:
   schedule:

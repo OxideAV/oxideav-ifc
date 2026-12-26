@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Polygon triangulation is `O(n log n)` for every loop shape. The constrained Delaunay construction was quadratic on comb-shaped loops and on large cocircular point sets (64 000-vertex comb 9.1 s, 200 000-vertex square-toothed comb 117 s, 200 000-gon 37 s, a 200 000-vertex saw-tooth comb not finished after 55 minutes); those now take 0.06 s, 0.20 s, 0.05 s and 0.21 s. `kernel::triangulate_polygon`, `FaceMesher::add_planar_face` and every tessellator that triangulates a face or a profile cap go through the same path, so callers no longer need to bound loop sizes to stay responsive.
+- A hole whose edge lies on the outer ring (or any segment the rings cover twice) was treated as a boundary on both passes and the hole filled in; such a segment is now no boundary (even-odd rule), in the Delaunay path as in the new one.
+- A ring that crosses itself and has more than 1024 points is `GeometryError::BadProfile` instead of being handed to the ear-clipping fallback, whose cost grows with the square to the cube of the point count. Smaller ones are ear-clipped as before.
+
+### Added
+
+- A sweep-line triangulator (`geometry::sweep`, internal) behind the Delaunay construction: one sweep over the distinct points, the crossed edges in a height-balanced sequence tree, one funnel of untriangulated vertices per interior span, orientation signs evaluated exactly. Rings may touch at a vertex, inside an edge or along an edge, pass twice through a point or double an edge; crossing edges are detected and reported. It takes over when the Delaunay construction overruns its new work allowance (96 steps per point; ordinary faces use 12 to 45 and keep their exact triangles) or rejects the input.
+- `examples/triangulate_shapes` — times the triangulator on generated combs, spirals, stars, near-collinear slivers, plates with a grid of holes, regular polygons and self-crossing scribbles of any size.
+- Fuzz target `triangulate`: ring sets on an integer grid, with the sweep-line result checked exactly (counter-clockwise, edge to edge, no ring point inside a triangle) and compared with the default path's area.
+
+### Changed
+
+- Triangle choice changes only for faces the Delaunay construction gives up on — loops costing more than 96 steps per point (combs from about a thousand vertices, stars and circles of tens of thousands) and inputs it rejected as degenerate, which used to be ear-clipped. Those come out as sweep-line triangles: the same vertices, the same counter-clockwise winding, the same count `n − 2 + 2·holes`, the same area, different diagonals and no Delaunay shape guarantee.
+
 ## [0.0.5](https://github.com/OxideAV/oxideav-ifc/compare/v0.0.4...v0.0.5) - 2026-12-13
 
 ### Other

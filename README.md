@@ -173,8 +173,9 @@ println!("{} verts, {} tris", mesh.vertex_count(), mesh.triangle_count());
   (`IfcConnectedFaceSet.CfsFaces`) is walked to its `IfcFace`s; the
   `IfcFaceOuterBound` loop is the boundary and every other
   `IfcFaceBound` is an inner **hole** — the loops are projected onto the
-  face plane (Newell normal) and triangulated hole-aware (bridge + ear
-  clip), so concave faces and face holes mesh exactly; convex
+  face plane (Newell normal) and triangulated hole-aware (constrained
+  Delaunay, sweep line for very large or degenerate loops), so concave
+  faces and face holes mesh exactly; convex
   single-bound faces keep the fan fast path. The shared vertex table is
   de-duplicated by `IfcCartesianPoint` id, so a point referenced by
   several loops (the §8.8.3.18 invariant guarantees at least three)
@@ -555,7 +556,7 @@ watertightness.
 ### Fuzzing
 
 `fuzz/` is a `cargo-fuzz` crate (its own workspace; needs a nightly
-toolchain) with two targets, run daily by the `Fuzz` workflow:
+toolchain) with three targets, run daily by the `Fuzz` workflow:
 
 * `tessellate` — every instance of an arbitrary STEP file is run
   through `tessellate_item` and `curve_points` under tight `StepLimits`, so the face-set /
@@ -569,22 +570,32 @@ toolchain) with two targets, run daily by the `Fuzz` workflow:
   asserted, so a classification or stitching bug is a finding. One
   input in eight also meets a dense sphere both ways round — the
   window-localised classifier path.
+* `triangulate` — ring sets on a coarse integer grid (coincident
+  points, collinear runs, touching, overlapping and crossing rings)
+  through the polygon triangulator. Integer coordinates make the checks
+  exact: the sweep-line triangulator either refuses the input or
+  returns counter-clockwise triangles that meet edge to edge with no
+  ring point inside a triangle or a triangle edge, and whenever it
+  accepts, the default (Delaunay-first) path covers exactly the same
+  area.
 
 ```sh
 cd fuzz && cargo fuzz run tessellate seeds -- -max_total_time=300
 cd fuzz && cargo fuzz run mesh_boolean -- -max_total_time=300
+cd fuzz && cargo fuzz run triangulate -- -max_total_time=300 -max_len=400
 ```
 
-Bounded foreground runs of this release: `tessellate` 33 418 runs /
-100 s and `mesh_boolean` 20 388 runs / 110 s, no findings — after one
-earlier in the round: sampling curves exposed a per-path walk of
-reference lattices in the curve-dimension query, now bounded and
-pinned by a test.
+Bounded foreground runs of this release: `tessellate` 180 966 runs /
+181 s, `mesh_boolean` 47 521 runs / 151 s and `triangulate` 632 166
+runs / 181 s, no findings in the library (the first `triangulate` run
+tightened the target's own check: a hole collapsed onto a single point
+is no geometry and may lie on a triangle edge).
 
 Hostile-geometry work is bounded throughout: curve samples, B-spline
 control nets, sweep sections, per-face triangles, refinement rounds,
-Delaunay flips, the cross-face chord repair and the Boolean fragment
-count all carry hard caps.
+the Delaunay construction (a work allowance linear in the point
+count), the cross-face chord repair and the Boolean fragment count all
+carry hard caps.
 
 ### Alignment curves (IFC 4.3)
 
@@ -743,6 +754,43 @@ small one (six plane cuts with re-capped sections, linear in the
 mesh) instead of a partition of every face. A curved half-space
 selecting the inside of its base now costs one Boolean instead of two.
 
+**Polygon triangulation** (`cargo run --release --no-default-features
+--example triangulate_shapes -- <shape> <n>`: one planar loop of `n`
+vertices through `kernel::triangulate_polygon`; one run each, peak
+resident set of the whole process):
+
+| Loop | Vertices | Before | After | Peak memory after |
+|---|---|---|---|---|
+| Saw-tooth comb | 16 000 | 0.50 s | 0.016 s | 5 MiB |
+| | 64 000 | 9.1 s | 0.063 s | 18 MiB |
+| | 200 000 | stopped after 55 min | **0.21 s** | 52 MiB |
+| | 500 000 | — | 0.55 s | 136 MiB |
+| Square-toothed comb | 64 000 | 6.9 s | 0.062 s | 17 MiB |
+| | 200 000 | 117 s | **0.20 s** | 43 MiB |
+| Star | 64 000 | 0.74 s | 0.071 s | 17 MiB |
+| | 200 000 | 46.9 s | 0.22 s | 43 MiB |
+| Regular polygon | 200 000 | 36.9 s | 0.049 s | 42 MiB |
+| | 500 000 | 238 s | 0.22 s | 108 MiB |
+| Spiral arm, 12 turns | 200 000 | 0.37 s | 0.22 s | 40 MiB |
+| | 500 000 | 1.9 s | 0.52 s | 98 MiB |
+| Near-collinear sliver | 500 000 | 0.14 s | 0.12 s | 122 MiB |
+| Plate with 124 610 square holes | 498 440 | 0.26 s | 0.26 s | 129 MiB |
+| Self-crossing scribble (refused) | 200 000 | 0.26 s | 0.26 s | 42 MiB |
+
+Every row gives `n − 2 + 2·holes` triangles whose areas sum to the
+shoelace area within 10⁻⁹ (relative). The incremental Delaunay
+construction is quadratic on rows of points joined by long thin teeth
+and on large cocircular sets; it now runs under a work allowance of 96
+steps per point (ordinary faces take 12 to 45, the fixtures at most
+27) and hands what overruns it to a sweep-line triangulator that is
+`O(n log n)` for any shape — about 0.3 µs per vertex on its own, the
+rest of the "after" column being the abandoned Delaunay attempt.
+Ordinary faces are untouched: same triangles, same time (L-shape
+1.1 µs, 12-gon with an octagonal hole 4.1 µs, 100-point star 20 µs,
+400-gon with four holes 158 µs; the six fixtures within noise of
+before, the 18 916-triangle advanced-Brep one at 9.3 ms against
+11.4 ms). Peak memory did not move.
+
 ## Phase 4 surface — semantic data layer
 
 The typed model resolves the definition / association relationships
@@ -860,8 +908,17 @@ other ISO 10303 readers (the STEP AP203 / AP214 / AP242 reader
   clipped to the fundamental domain, triangulated and refined),
   `add_parameter_face`; faces sharing boundary vertex ids come out
   watertight, `finish` repairs the refinement's T-junctions.
-* `triangulate_polygon` — constrained Delaunay triangulation of a 2-D
-  polygon with holes (ear clipping with hole bridges as the fallback).
+* `triangulate_polygon` — triangulation of a 2-D polygon with holes in
+  `O(n log n)` for any shape: constrained Delaunay wherever that takes
+  linear time (every ordinary face), a sweep-line triangulation with
+  exact orientation predicates for the rest (combs, spirals, stars and
+  circles of hundreds of thousands of vertices; rings that touch at a
+  vertex, inside an edge or along an edge). A simple ring of `n`
+  vertices with `h` holes gives `n − 2 + 2·h` counter-clockwise
+  triangles over the input indices. Ear clipping with hole bridges
+  remains for self-crossing rings of up to 1024 points; larger ones are
+  an error. `FaceMesher::add_planar_face` goes through the same path,
+  so a planar face needs no size limit on the caller's side.
 
 ## Cargo features
 

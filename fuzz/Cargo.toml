@@ -29,6 +29,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "triangulate"
+path = "fuzz_targets/triangulate.rs"
+test = false
+doc = false
+bench = false
+
 # The fuzz crate is its own workspace root (it sits inside the
 # umbrella tree but is not a member of it).
 [workspace]
