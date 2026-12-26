@@ -6561,9 +6561,8 @@ fn cross2(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
     (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
 }
 
-/// Largest point count handed to the ear-clipping fallback, whose cost
-/// grows with the square (and, on malformed rings, the cube) of the
-/// point count.
+/// Largest ring [`ear_clip`] is used for (its cost grows with the square
+/// of the point count, and with the cube on a malformed ring).
 const EAR_CLIP_MAX_POINTS: usize = 1024;
 
 /// Triangulate a [`ProfileArea`] cap — an outer polygon with holes.
@@ -6574,7 +6573,7 @@ const EAR_CLIP_MAX_POINTS: usize = 1024;
 ///
 /// This is plain computational geometry, not IFC semantics: the EXPRESS
 /// schema defines the profile *area*; how the planar caps are decomposed
-/// into triangles is an extraction choice. Three methods are tried in
+/// into triangles is an extraction choice. Two methods are tried in
 /// turn:
 ///
 /// 1. constrained Delaunay ([`cdt`]) under a work allowance linear in
@@ -6583,12 +6582,14 @@ const EAR_CLIP_MAX_POINTS: usize = 1024;
 /// 2. the sweep-line triangulator ([`sweep`]): `O(n log n)` whatever the
 ///    shape, exact predicates, any touching configuration — for the
 ///    inputs the first method gives up on (too costly, or degenerate
-///    beyond its tolerances);
-/// 3. hole bridging + ear clipping, for small rings only: the one method
-///    that still returns triangles for a ring that crosses itself.
+///    beyond its tolerances).
 ///
-/// The whole chain is `O(n log n)`; a ring that crosses itself and has
-/// more than [`EAR_CLIP_MAX_POINTS`] points is [`GeometryError::BadProfile`].
+/// A result is only accepted when its triangles add up to the outer
+/// ring's area minus the holes' ([`RegionArea`]). A ring set that is not
+/// a valid region — a ring crossing itself, a hole outside the outer
+/// ring or across it, overlapping holes — is
+/// [`GeometryError::BadProfile`], at the same `O(n log n)` cost as a
+/// valid one.
 fn triangulate_profile(area: &ProfileArea) -> Result<Vec<[u32; 3]>, GeometryError> {
     let mut pts: Vec<[f64; 2]> = Vec::with_capacity(area.point_count());
     let mut rings: Vec<Vec<u32>> = Vec::with_capacity(area.holes.len() + 1);
@@ -6597,16 +6598,91 @@ fn triangulate_profile(area: &ProfileArea) -> Result<Vec<[u32; 3]>, GeometryErro
         pts.extend_from_slice(ring);
         rings.push((start..pts.len() as u32).collect());
     }
-    if let Ok(t) = cdt::triangulate(&pts, &rings) {
+    let region = RegionArea::of(area);
+    if let Ok(t) = cdt::triangulate(&pts, &rings)
+        && region.is_covered_by(&pts, &t)
+    {
         return Ok(t);
     }
-    if let Ok(t) = sweep::triangulate(&pts, &rings) {
-        return Ok(t);
+    match sweep::triangulate(&pts, &rings) {
+        Ok(t) if region.is_covered_by(&pts, &t) => Ok(t),
+        _ => Err(GeometryError::BadProfile),
     }
-    if pts.len() > EAR_CLIP_MAX_POINTS {
-        return Err(GeometryError::BadProfile);
+}
+
+/// The area a valid ring set bounds — the outer ring's area minus every
+/// hole's — and the slack a triangulation of it is allowed. The outer
+/// ring is the one of largest area, as it must be to enclose the others:
+/// a file that lists a hole first, or flags the wrong bound as the outer
+/// one, describes the same region.
+///
+/// Both triangulators fill the rings' edge set by the even-odd rule,
+/// which is the region only when the rings are valid: each ring simple
+/// (it may touch itself, not cross), every hole inside the outer ring,
+/// no two holes overlapping. The triangle areas then add up to exactly
+/// this figure. They do not when a ring crosses itself (the lobes of a
+/// figure of eight cancel in the ring's signed area and add in the
+/// fill; a part wound twice counts twice in the signed area and not at
+/// all in the fill), when a hole lies outside the outer ring or across
+/// it (the fill gains what the difference loses), or when two holes
+/// overlap. One pass over the result therefore tells a valid ring set
+/// from an invalid one, whichever triangulator produced it.
+struct RegionArea {
+    /// Twice the area.
+    doubled: f64,
+    slack: f64,
+}
+
+impl RegionArea {
+    fn of(area: &ProfileArea) -> Self {
+        // Areas are summed about the first point, so a ring set far from
+        // the origin loses no digits to cancellation.
+        let origin = area.outer.first().copied().unwrap_or([0.0, 0.0]);
+        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        let mut perimeter = 0.0;
+        let mut ring_area = |ring: &[[f64; 2]]| -> f64 {
+            let mut sum = 0.0;
+            for i in 0..ring.len() {
+                let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
+                let (ax, ay) = (a[0] - origin[0], a[1] - origin[1]);
+                let (bx, by) = (b[0] - origin[0], b[1] - origin[1]);
+                sum += ax * by - bx * ay;
+                perimeter += (bx - ax).abs() + (by - ay).abs();
+                for k in 0..2 {
+                    lo[k] = lo[k].min(a[k]);
+                    hi[k] = hi[k].max(a[k]);
+                }
+            }
+            sum.abs()
+        };
+        let mut largest = ring_area(&area.outer);
+        let mut total = largest;
+        for hole in &area.holes {
+            let a = ring_area(hole);
+            largest = largest.max(a);
+            total += a;
+        }
+        let extent = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(0.0);
+        Self {
+            doubled: 2.0 * largest - total,
+            // Rounding of the two sums, plus what merging points closer
+            // than 1e-12 of the extent (the Delaunay construction does)
+            // can move the boundary by.
+            slack: 1e-9 * total + 8e-12 * extent * perimeter,
+        }
     }
-    ear_clip_profile(area)
+
+    /// Whether `tris` (counter-clockwise, over `pts`) add up to the
+    /// region's area.
+    fn is_covered_by(&self, pts: &[[f64; 2]], tris: &[[u32; 3]]) -> bool {
+        let mut sum = 0.0;
+        for t in tris {
+            let (a, b, c) = (pts[t[0] as usize], pts[t[1] as usize], pts[t[2] as usize]);
+            sum += (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        }
+        // A sum that is not finite fails the comparison.
+        self.doubled > 0.0 && (sum - self.doubled).abs() <= self.slack
+    }
 }
 
 /// The sweep-line triangulation alone (see [`triangulate_profile`]).
@@ -6618,167 +6694,10 @@ fn sweep_profile(area: &ProfileArea) -> Result<Vec<[u32; 3]>, GeometryError> {
         pts.extend_from_slice(ring);
         rings.push((start..pts.len() as u32).collect());
     }
-    sweep::triangulate(&pts, &rings).map_err(|_| GeometryError::BadProfile)
-}
-
-/// Hole bridging + ear clipping (the fallback of [`triangulate_profile`]).
-fn ear_clip_profile(area: &ProfileArea) -> Result<Vec<[u32; 3]>, GeometryError> {
-    // Working polygon: (original concatenated index, position). Outer is
-    // CCW; holes are walked clockwise when merged so the bridged polygon
-    // stays consistently oriented.
-    let mut poly: Vec<(u32, [f64; 2])> = area
-        .outer
-        .iter()
-        .enumerate()
-        .map(|(i, &p)| (i as u32, p))
-        .collect();
-
-    // All rings' edges (for bridge-visibility tests) as point pairs.
-    let mut all_edges: Vec<([f64; 2], [f64; 2])> = Vec::new();
-    for ring in area.rings() {
-        for i in 0..ring.len() {
-            all_edges.push((ring[i], ring[(i + 1) % ring.len()]));
-        }
+    match sweep::triangulate(&pts, &rings) {
+        Ok(t) if RegionArea::of(area).is_covered_by(&pts, &t) => Ok(t),
+        _ => Err(GeometryError::BadProfile),
     }
-
-    let mut offset = area.outer.len() as u32;
-    for hole in &area.holes {
-        // Hole vertices clockwise (the ring is stored CCW), tagged with
-        // their concatenated-index positions.
-        let hverts: Vec<(u32, [f64; 2])> = hole
-            .iter()
-            .enumerate()
-            .rev()
-            .map(|(i, &p)| (offset + i as u32, p))
-            .collect();
-        let bridge = merge_hole(&mut poly, &hverts, &all_edges)?;
-        // Later bridges must not cross this one.
-        all_edges.push(bridge);
-        offset += hole.len() as u32;
-    }
-
-    ear_clip(poly)
-}
-
-/// Splice one hole (given clockwise) into the outer polygon through a
-/// mutually visible vertex pair, duplicating the two bridge vertices;
-/// returns the bridge segment (later bridges must not cross it).
-///
-/// Visibility is brute force: candidate (outer, hole) vertex pairs are
-/// tried nearest-first, accepting the first bridge segment that crosses
-/// no ring edge. Ring sizes are small (profile boundaries), so the
-/// quadratic scan is cheap and avoids the corner cases of ray-casting
-/// approaches.
-fn merge_hole(
-    poly: &mut Vec<(u32, [f64; 2])>,
-    hole: &[(u32, [f64; 2])],
-    all_edges: &[([f64; 2], [f64; 2])],
-) -> Result<([f64; 2], [f64; 2]), GeometryError> {
-    let mut pairs: Vec<(f64, usize, usize)> = Vec::with_capacity(poly.len() * hole.len());
-    for (pi, &(_, pp)) in poly.iter().enumerate() {
-        for (hi, &(_, hp)) in hole.iter().enumerate() {
-            let d2 = (pp[0] - hp[0]).powi(2) + (pp[1] - hp[1]).powi(2);
-            pairs.push((d2, pi, hi));
-        }
-    }
-    pairs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(core::cmp::Ordering::Equal));
-
-    // A bridge must leave both ends through their interior sector: at a
-    // vertex the boundary passes more than once (an earlier bridge's
-    // duplicated end), only one of the copies opens towards the hole.
-    let (np, nh) = (poly.len(), hole.len());
-    let opens = |pi: usize, hi: usize| -> bool {
-        let (a, b) = (poly[pi].1, hole[hi].1);
-        in_cone(poly[(pi + np - 1) % np].1, a, poly[(pi + 1) % np].1, b)
-            && in_cone(hole[(hi + nh - 1) % nh].1, b, hole[(hi + 1) % nh].1, a)
-    };
-    let chosen = pairs
-        .iter()
-        .find(|&&(_, pi, hi)| opens(pi, hi) && bridge_is_clear(poly[pi].1, hole[hi].1, all_edges))
-        .or_else(|| {
-            pairs
-                .iter()
-                .find(|&&(_, pi, hi)| bridge_is_clear(poly[pi].1, hole[hi].1, all_edges))
-        })
-        .copied();
-    let (_, pi, hi) = chosen.ok_or(GeometryError::BadProfile)?;
-    let a = poly[pi].1;
-    let b = hole[hi].1;
-    // poly[..=pi] ++ hole[hi..] ++ hole[..=hi] ++ poly[pi..]: walk the
-    // whole hole cycle starting (and ending, duplicated) at hi, then
-    // return to the duplicated outer vertex pi.
-    let mut spliced: Vec<(u32, [f64; 2])> = Vec::with_capacity(poly.len() + hole.len() + 2);
-    spliced.extend_from_slice(&poly[..=pi]);
-    spliced.extend_from_slice(&hole[hi..]);
-    spliced.extend_from_slice(&hole[..=hi]);
-    spliced.extend_from_slice(&poly[pi..]);
-    *poly = spliced;
-    Ok((a, b))
-}
-
-/// `true` when the direction from `v` towards `p` points into the
-/// interior sector of the boundary corner `prev → v → next` (the
-/// boundary runs counter-clockwise, interior on its left).
-fn in_cone(prev: [f64; 2], v: [f64; 2], next: [f64; 2], p: [f64; 2]) -> bool {
-    let convex = cross2(prev, v, next) >= 0.0;
-    let left_in = cross2(prev, v, p) > 0.0;
-    let left_out = cross2(v, next, p) > 0.0;
-    if convex {
-        left_in && left_out
-    } else {
-        left_in || left_out
-    }
-}
-
-/// `true` when the open segment `a–b` crosses none of `edges` (touching
-/// an edge exactly at `a` or `b` is allowed — the bridge ends on ring
-/// vertices).
-fn bridge_is_clear(a: [f64; 2], b: [f64; 2], edges: &[([f64; 2], [f64; 2])]) -> bool {
-    for &(p, q) in edges {
-        if segments_cross(a, b, p, q) {
-            return false;
-        }
-    }
-    true
-}
-
-/// Segment intersection test for the bridge scan: `true` when segment
-/// `a–b` and segment `p–q` intersect anywhere other than at a shared
-/// endpoint of `a`/`b`.
-fn segments_cross(a: [f64; 2], b: [f64; 2], p: [f64; 2], q: [f64; 2]) -> bool {
-    let eps = 1e-12
-        * [a, b, p, q]
-            .iter()
-            .map(|v| v[0].abs().max(v[1].abs()))
-            .fold(1.0f64, f64::max)
-            .powi(2);
-    let same =
-        |u: [f64; 2], v: [f64; 2]| (u[0] - v[0]).abs() < 1e-12 && (u[1] - v[1]).abs() < 1e-12;
-    // Edges sharing a bridge endpoint never disqualify the bridge.
-    if same(a, p) || same(a, q) || same(b, p) || same(b, q) {
-        return false;
-    }
-    let d1 = cross2(a, b, p);
-    let d2 = cross2(a, b, q);
-    let d3 = cross2(p, q, a);
-    let d4 = cross2(p, q, b);
-    if ((d1 > eps && d2 < -eps) || (d1 < -eps && d2 > eps))
-        && ((d3 > eps && d4 < -eps) || (d3 < -eps && d4 > eps))
-    {
-        return true;
-    }
-    // Collinear touch: an endpoint of one segment lying on the other.
-    let on_segment = |u: [f64; 2], v: [f64; 2], w: [f64; 2], d: f64| {
-        d.abs() <= eps
-            && w[0] >= u[0].min(v[0]) - 1e-12
-            && w[0] <= u[0].max(v[0]) + 1e-12
-            && w[1] >= u[1].min(v[1]) - 1e-12
-            && w[1] <= u[1].max(v[1]) + 1e-12
-    };
-    on_segment(a, b, p, d1)
-        || on_segment(a, b, q, d2)
-        || on_segment(p, q, a, d3)
-        || on_segment(p, q, b, d4)
 }
 
 /// Ear-clip a (weakly) simple counter-clockwise polygon into triangles
@@ -7191,6 +7110,9 @@ fn triangulate_face_3d(
     // Project the face onto its own plane and triangulate hole-aware.
     let pts3: Vec<[f64; 3]> = outer.iter().map(|&(_, p)| p).collect();
     let n = newell_normal(&pts3);
+    if no_net_area(n, loop_perimeter(outer)) {
+        return Err(GeometryError::BadCoordinates);
+    }
     let Some(n) = normalise(n) else {
         return Err(GeometryError::BadCoordinates);
     };
@@ -7505,9 +7427,31 @@ fn newell_normal(pts: &[[f64; 3]]) -> [f64; 3] {
     n
 }
 
+/// The length of a closed 3-D loop.
+fn loop_perimeter(pts: &[(u32, [f64; 3])]) -> f64 {
+    (0..pts.len())
+        .map(|i| {
+            let (a, b) = (pts[i].1, pts[(i + 1) % pts.len()].1);
+            let e = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            dot_raw(e, e).sqrt()
+        })
+        .sum()
+}
+
+/// Whether a loop's Newell normal `n` (twice its area vector) is only
+/// rounding: the loop is collapsed onto a line, or its lobes cancel as
+/// those of a figure of eight do. Either way it has no plane.
+fn no_net_area(n: [f64; 3], perimeter: f64) -> bool {
+    // (A length that is not a number has none either.)
+    let some = dot_raw(n, n).sqrt() > 1e-12 * perimeter * perimeter;
+    !some
+}
+
 /// `true` when a 3-D loop is convex: every consecutive edge pair's
 /// cross product points along the loop's Newell normal (within a
-/// scale-relative tolerance, collinear corners allowed).
+/// scale-relative tolerance, collinear corners allowed), and the loop
+/// turns through one full revolution — a loop that only ever turns left
+/// but goes around twice crosses itself.
 fn convex_loop(pts: &[(u32, [f64; 3])]) -> bool {
     let pts3: Vec<[f64; 3]> = pts.iter().map(|&(_, p)| p).collect();
     let n = newell_normal(&pts3);
@@ -7517,17 +7461,54 @@ fn convex_loop(pts: &[(u32, [f64; 3])]) -> bool {
         .fold(1.0f64, f64::max);
     let eps = 1e-12 * scale * scale;
     let len = pts3.len();
-    for i in 0..len {
+    let corner = |i: usize| -> ([f64; 3], [f64; 3]) {
         let a = pts3[i];
         let b = pts3[(i + 1) % len];
         let c = pts3[(i + 2) % len];
-        let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-        let e2 = [c[0] - b[0], c[1] - b[1], c[2] - b[2]];
+        (
+            [b[0] - a[0], b[1] - a[1], b[2] - a[2]],
+            [c[0] - b[0], c[1] - b[1], c[2] - b[2]],
+        )
+    };
+    let perimeter = loop_perimeter(pts);
+    let unit = match normalise(n) {
+        Some(unit) if !no_net_area(n, perimeter) => unit,
+        // No net area: a loop collapsed onto a line (which the fan
+        // renders as nothing), unless some corner does turn — then its
+        // lobes cancel.
+        _ => {
+            let flat = (1e-9 * perimeter * perimeter).max(eps);
+            return (0..len).all(|i| {
+                let (e1, e2) = corner(i);
+                let c = cross_raw(e1, e2);
+                dot_raw(c, c).sqrt() <= flat
+            });
+        }
+    };
+    for i in 0..len {
+        let (e1, e2) = corner(i);
         if dot_raw(cross_raw(e1, e2), n) < -eps {
             return false;
         }
     }
-    true
+    // Every corner turns left (or not at all), so the turning angles
+    // between successive edges add up to a whole number of revolutions:
+    // one for a convex loop. Edges of rounding size (coincident points
+    // a welded mesh leaves in a loop) have no direction and are passed
+    // over.
+    let edge = |i: usize| corner(i).0;
+    let least = (1e-9 * perimeter).powi(2);
+    let mut edges = (0..len).map(edge).filter(|&e| dot_raw(e, e) > least);
+    let Some(first) = edges.next() else {
+        return true;
+    };
+    let mut turned = 0.0;
+    let mut last = first;
+    for e in edges.chain(core::iter::once(first)) {
+        turned += dot_raw(cross_raw(last, e), unit).atan2(dot_raw(last, e));
+        last = e;
+    }
+    turned < 3.0 * core::f64::consts::PI
 }
 
 /// Resolve the `Coordinates` reference (the first face-set attribute) to
@@ -12633,5 +12614,121 @@ mod tests {
         // Half turn: 24 segments → 25 rings × 4 verts = 100.
         assert_eq!(m.vertex_count(), 100);
         assert!(m.triangle_count() > 0);
+    }
+    fn loop_3d(points: &[[f64; 2]]) -> Vec<(u32, [f64; 3])> {
+        // On a tilted plane, away from the origin.
+        points
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (i as u32, [3.0 + p[0], -2.0 + 0.6 * p[1], 5.0 + 0.8 * p[1]]))
+            .collect()
+    }
+
+    /// The fan fast path is for convex loops only: a loop that turns
+    /// left at every corner but goes around twice crosses itself, and a
+    /// figure of eight has no net area to give it a side.
+    #[test]
+    fn convex_loop_goes_around_once() {
+        let polygon = |n: usize, turns: f64| -> Vec<[f64; 2]> {
+            (0..n)
+                .map(|i| {
+                    let a = turns * core::f64::consts::TAU * i as f64 / n as f64;
+                    let r = 1.0 + 0.5 * i as f64 / n as f64 * (turns - 1.0);
+                    [r * a.cos(), r * a.sin()]
+                })
+                .collect()
+        };
+        assert!(convex_loop(&loop_3d(&polygon(40, 1.0))));
+        assert!(!convex_loop(&loop_3d(&polygon(40, 2.0))));
+        assert!(!convex_loop(&loop_3d(&polygon(60, 3.0))));
+        // Collinear corners and coincident points (a welded mesh leaves
+        // both in a loop) do not count as turns.
+        let mut square = vec![
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [2.0, 0.0],
+            [2.0, 2.0],
+            [2.0, 2.0 + 4e-16],
+            [2.0, 2.0],
+            [0.0, 2.0],
+        ];
+        assert!(convex_loop(&loop_3d(&square)));
+        square.swap(1, 2); // a spur along the bottom edge
+        assert!(!convex_loop(&loop_3d(&square)));
+        // A figure of eight with equal lobes: no net area.
+        let eight = [[0.0, 0.0], [4.0, 4.0], [4.0, 0.0], [0.0, 4.0]];
+        assert!(!convex_loop(&loop_3d(&eight)));
+        // A loop collapsed onto a line keeps the (empty) fan.
+        assert!(convex_loop(&loop_3d(&[[0.0, 0.0], [1.0, 0.0], [3.0, 0.0]])));
+    }
+
+    /// The area rule: a triangulation is accepted only when it adds up
+    /// to the largest ring minus the others.
+    #[test]
+    fn region_area_tells_valid_ring_sets() {
+        let square = |x: f64, y: f64, side: f64| -> Vec<[f64; 2]> {
+            vec![[x, y], [x + side, y], [x + side, y + side], [x, y + side]]
+        };
+        let ok = |outer: Vec<[f64; 2]>, holes: Vec<Vec<[f64; 2]>>| -> Option<f64> {
+            let area = ProfileArea { outer, holes };
+            let tris = triangulate_profile(&area).ok()?;
+            let all: Vec<[f64; 2]> = area.rings().flatten().copied().collect();
+            Some(
+                tris.iter()
+                    .map(|t| {
+                        0.5 * cross2(all[t[0] as usize], all[t[1] as usize], all[t[2] as usize])
+                    })
+                    .sum(),
+            )
+        };
+        // Far from the origin, so the sums have something to cancel.
+        let far = 1e7;
+        assert_eq!(
+            ok(
+                square(far, far, 4.0),
+                vec![square(far + 1.0, far + 1.0, 1.0)]
+            ),
+            Some(15.0)
+        );
+        // The outer ring listed as a hole is still the outer ring.
+        assert_eq!(
+            ok(
+                square(far + 1.0, far + 1.0, 1.0),
+                vec![square(far, far, 4.0)]
+            ),
+            Some(15.0)
+        );
+        // A hole outside, across, or over another hole; a hole within a
+        // hole; the outer ring twice.
+        assert_eq!(
+            ok(square(0.0, 0.0, 4.0), vec![square(10.0, 0.0, 1.0)]),
+            None
+        );
+        assert_eq!(ok(square(0.0, 0.0, 4.0), vec![square(3.5, 1.0, 1.0)]), None);
+        assert_eq!(
+            ok(
+                square(0.0, 0.0, 4.0),
+                vec![square(1.0, 1.0, 1.0), square(1.5, 1.5, 1.0)]
+            ),
+            None
+        );
+        assert_eq!(
+            ok(
+                square(0.0, 0.0, 4.0),
+                vec![square(1.0, 1.0, 2.0), square(1.5, 1.5, 1.0)]
+            ),
+            None
+        );
+        assert_eq!(ok(square(0.0, 0.0, 4.0), vec![square(0.0, 0.0, 4.0)]), None);
+        // A ring through one point twice: two lobes wound the same way
+        // bound a region, wound opposite ways they are a figure of eight.
+        let lobes = |flip: bool| -> Vec<[f64; 2]> {
+            let mut ring = vec![[0.0, 0.0], [2.0, -1.0], [2.0, 1.0], [0.0, 0.0]];
+            let left = [[-2.0, 1.0], [-2.0, -1.0]];
+            ring.extend(if flip { [left[1], left[0]] } else { left });
+            ring
+        };
+        assert_eq!(ok(lobes(false), vec![]), Some(4.0));
+        assert_eq!(ok(lobes(true), vec![]), None);
     }
 }
