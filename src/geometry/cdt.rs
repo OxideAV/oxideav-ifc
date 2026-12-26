@@ -18,19 +18,38 @@
 //! 3. the triangles are classified by flood fill from the super-
 //!    triangle: crossing a constrained edge toggles inside / outside, so
 //!    the region is the odd-depth set (inside the outer ring, outside
-//!    every hole).
+//!    every hole). A segment covered twice by the rings is not a
+//!    boundary (even-odd rule), so its mark is taken off again.
 //!
 //! Duplicate input points are merged onto their first occurrence. All
-//! loops are bounded (walk steps, flip budget), and any failure (self-
-//! intersecting rings, a budget exhausted) is reported so the caller can
-//! fall back to ear clipping. Unlike ear clipping with hole bridges this
-//! is `O(n log n)` in practice and handles any number of holes, holes
-//! touching each other or the outer ring at a vertex, and rings sharing
-//! vertices without bridge selection.
+//! loops are bounded, and the whole construction runs under a work
+//! allowance linear in the point count, so it costs `O(n)` whether it
+//! succeeds or not; any failure (self-intersecting rings, the allowance
+//! spent on an input the incremental construction handles badly) is
+//! reported so the caller can fall back to the sweep-line triangulator.
+//! It handles any number of holes, holes touching each other or the
+//! outer ring at a vertex, and rings sharing vertices.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 
 const NONE: u32 = u32::MAX;
+
+/// Work allowance of one triangulation: `WORK_PER_POINT · n +
+/// WORK_FLOOR` elementary steps (triangle-walk steps, edge legality
+/// tests, triangles visited around a constraint's start, edges walked
+/// along a constraint).
+///
+/// Ordinary input — convex and mildly concave rings, plates with many
+/// holes, sampled curves — takes 12 to 45 steps per point. The
+/// incremental construction has inputs it handles in quadratic time
+/// (rows of points joined by long thin teeth, where each insertion or
+/// constraint disturbs a number of triangles proportional to the row;
+/// large cocircular sets, where the tolerance of the in-circle test
+/// leaves vertices of very high degree); those overrun the allowance
+/// early and are left to the sweep-line triangulator.
+const WORK_PER_POINT: usize = 96;
+const WORK_FLOOR: usize = 8192;
 
 /// Why the triangulation could not be built (the caller falls back).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +67,11 @@ struct Mesh {
     vtri: Vec<u32>,
     last: u32,
     eps: f64,
+    /// Elementary steps taken so far (walk steps, edge legality tests,
+    /// fan triangles, constraint-recovery steps).
+    work: Cell<usize>,
+    /// The step count at which the construction is abandoned.
+    allowance: usize,
 }
 
 fn orient(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
@@ -83,6 +107,17 @@ fn morton(x: u32, y: u32) -> u64 {
 }
 
 impl Mesh {
+    /// Account for `steps` elementary steps; an error once the
+    /// allowance is spent.
+    fn spend(&self, steps: usize) -> Result<(), CdtError> {
+        let total = self.work.get() + steps;
+        self.work.set(total);
+        if total > self.allowance {
+            return Err(CdtError);
+        }
+        Ok(())
+    }
+
     fn edge_index(&self, t: u32, a: u32, b: u32) -> Option<usize> {
         let v = self.tri[t as usize];
         (0..3).find(|&i| v[i] == a && v[(i + 1) % 3] == b)
@@ -128,6 +163,7 @@ impl Mesh {
             if steps > 4 * n + 64 {
                 break;
             }
+            self.spend(1)?;
             let v = self.tri[t as usize];
             let mut on: Option<usize> = None;
             for i in 0..3 {
@@ -148,6 +184,7 @@ impl Mesh {
             return Ok((t, on));
         }
         // Walk failed to settle (degenerate predicates): exhaustive scan.
+        self.spend(n)?;
         for (ti, v) in self.tri.iter().enumerate() {
             let mut inside = true;
             let mut on = None;
@@ -251,6 +288,7 @@ impl Mesh {
         let mut budget = 64 * self.tri.len() + 1024;
         while let Some((t, i)) = stack.pop() {
             budget = budget.checked_sub(1).ok_or(CdtError)?;
+            self.spend(1)?;
             if self.con[t as usize][i] {
                 continue;
             }
@@ -378,23 +416,31 @@ impl Mesh {
         loop {
             budget = budget.checked_sub(1).ok_or(CdtError)?;
             // Already an edge?
-            for t in self.fan(a) {
+            let around = self.fan(a);
+            self.spend(1 + around.len())?;
+            for &t in &around {
                 let v = self.tri[t as usize];
                 for i in 0..3 {
                     if (v[i] == a && v[(i + 1) % 3] == b) || (v[i] == b && v[(i + 1) % 3] == a) {
-                        self.con[t as usize][i] = true;
+                        // Toggle rather than set: a segment the rings
+                        // run along twice (a hole edge lying on the
+                        // outer ring, a bridge, a spur) has the same
+                        // side of the region on both of its sides and
+                        // is no boundary.
+                        let mark = !self.con[t as usize][i];
+                        self.con[t as usize][i] = mark;
                         let n = self.adj[t as usize][i];
                         if n != NONE
                             && let Some(j) = self.edge_index(n, v[(i + 1) % 3], v[i])
                         {
-                            self.con[n as usize][j] = true;
+                            self.con[n as usize][j] = mark;
                         }
                         return Ok(());
                     }
                 }
             }
             // A vertex exactly on the segment splits it.
-            for t in self.fan(a) {
+            for &t in &around {
                 let v = self.tri[t as usize];
                 for &c in &v {
                     if c == a || c == b {
@@ -417,7 +463,7 @@ impl Mesh {
             // crosses; flip the first crossed edge that can be flipped
             // (walking along the segment).
             let mut crossed: Option<(u32, usize)> = None;
-            for t in self.fan(a) {
+            for &t in &around {
                 let v = self.tri[t as usize];
                 let k = (0..3).find(|&k| v[k] == a).ok_or(CdtError)?;
                 let (x, y) = (v[(k + 1) % 3], v[(k + 2) % 3]);
@@ -437,6 +483,7 @@ impl Mesh {
             // Walk along the segment flipping where convex.
             let mut progressed = false;
             for _ in 0..self.tri.len() + 8 {
+                self.spend(1)?;
                 if self.con[t as usize][i] {
                     // Crossing another constraint: intersecting rings.
                     return Err(CdtError);
@@ -540,6 +587,7 @@ pub(super) fn triangulate(pts: &[[f64; 2]], rings: &[Vec<u32>]) -> Result<Vec<[u
             }
         }
     }
+    let allowance = WORK_PER_POINT * n + WORK_FLOOR;
     let mut m = Mesh {
         pts: norm.clone(),
         tri: Vec::with_capacity(2 * n + 8),
@@ -548,6 +596,8 @@ pub(super) fn triangulate(pts: &[[f64; 2]], rings: &[Vec<u32>]) -> Result<Vec<[u
         vtri: vec![NONE; n + 3],
         last: 0,
         eps: 1e-14,
+        work: Cell::new(0),
+        allowance,
     };
     // Super-triangle vertices n, n+1, n+2.
     m.pts.push([-20.0, -20.0]);
@@ -718,9 +768,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn large_circle_with_hole_is_fast() {
-        let n = 20_000;
+    fn annulus(n: usize) -> (Vec<[f64; 2]>, Vec<Vec<u32>>) {
         let mut pts: Vec<[f64; 2]> = (0..n)
             .map(|i| {
                 let a = 2.0 * core::f64::consts::PI * i as f64 / n as f64;
@@ -734,10 +782,36 @@ mod tests {
         }));
         let outer: Vec<u32> = (0..n as u32).collect();
         let hole: Vec<u32> = (base..base + n as u32).collect();
-        let t = triangulate(&pts, &[outer, hole]).unwrap();
+        (pts, vec![outer, hole])
+    }
+
+    #[test]
+    fn circle_with_hole() {
+        let n = 1_000;
+        let (pts, rings) = annulus(n);
+        let t = triangulate(&pts, &rings).unwrap();
         assert_eq!(t.len(), 2 * n);
         let want = 0.75 * n as f64 * 0.5 * (2.0 * core::f64::consts::PI / n as f64).sin();
         assert!((area(&pts, &t) - want).abs() < 1e-9);
+    }
+
+    /// Inputs the incremental construction handles in quadratic time
+    /// are abandoned once the linear work allowance is spent (the caller
+    /// then uses the sweep-line triangulator): two cocircular sets of
+    /// 20 000 points, and a 16 000-vertex comb.
+    #[test]
+    fn costly_input_is_abandoned_within_the_allowance() {
+        let (pts, rings) = annulus(20_000);
+        assert!(triangulate(&pts, &rings).is_err());
+
+        let teeth = 8_000;
+        let mut pts = vec![[0.0, 0.0], [teeth as f64, 0.0]];
+        for i in (0..teeth).rev() {
+            pts.push([i as f64 + 0.5, 2_000.0]);
+            pts.push([i as f64, 1.0]);
+        }
+        let ring: Vec<u32> = (0..pts.len() as u32).collect();
+        assert!(triangulate(&pts, &[ring]).is_err());
     }
 
     /// Random star-shaped outer rings with random non-overlapping
@@ -805,6 +879,36 @@ mod tests {
     fn self_intersecting_ring_is_an_error() {
         let pts = vec![[0.0, 0.0], [1.0, 1.0], [1.0, 0.0], [0.0, 1.0]];
         assert!(triangulate(&pts, &[vec![0, 1, 2, 3]]).is_err());
+    }
+
+    #[test]
+    fn hole_edge_on_the_outer_ring_is_no_boundary() {
+        // The hole's base lies on the outer ring's bottom edge: that
+        // stretch is covered twice and the hole opens to the outside.
+        let pts = vec![
+            [0.0, 0.0],
+            [4.0, 0.0],
+            [4.0, 4.0],
+            [0.0, 4.0],
+            [1.0, 0.0],
+            [2.0, 1.0],
+            [3.0, 0.0],
+        ];
+        let t = triangulate(&pts, &[vec![0, 1, 2, 3], vec![4, 5, 6]]).unwrap();
+        assert!((area(&pts, &t) - 15.0).abs() < 1e-12);
+        // A plate with its hole reached over a doubled edge.
+        let pts = vec![
+            [0.0, 0.0],
+            [1.0, 1.0],
+            [1.0, 3.0],
+            [3.0, 3.0],
+            [3.0, 1.0],
+            [4.0, 0.0],
+            [4.0, 4.0],
+            [0.0, 4.0],
+        ];
+        let t = triangulate(&pts, &[vec![0, 1, 2, 3, 4, 1, 0, 5, 6, 7]]).unwrap();
+        assert!((area(&pts, &t) - 12.0).abs() < 1e-12);
     }
 
     #[test]

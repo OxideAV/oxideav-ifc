@@ -34,7 +34,7 @@ use super::bspline;
 use super::surfaces::{ElementarySurface, ParamSurface, SurfaceKind};
 use super::{
     GeometryError, ProfileArea, Transform, TriMesh, VertexPool, cross_raw, dot_raw, normalise,
-    triangulate_face_3d, triangulate_profile, trim,
+    sweep_profile, triangulate_face_3d, triangulate_profile, trim,
 };
 
 /// Default angular density: the circle segment count the IFC
@@ -820,14 +820,47 @@ fn dedup_ring(mut ring: Vec<(u32, [f64; 3])>) -> Vec<(u32, [f64; 3])> {
     ring
 }
 
-/// Triangulate a 2-D polygon-with-holes (constrained Delaunay; hole
-/// bridging + ear clipping for degenerate input). The outer ring is
+/// Triangulate a 2-D polygon-with-holes. The outer ring is
 /// counter-clockwise; the returned counter-clockwise triangles index the
-/// concatenation outer ++ holes….
+/// concatenation outer ++ holes… (coincident points through the first of
+/// them).
+///
+/// Constrained Delaunay wherever that takes linear time (every ordinary
+/// face), a sweep-line triangulation otherwise — `O(n log n)` for any
+/// shape, including combs, spirals and stars of hundreds of thousands of
+/// vertices. A simple ring of `n` vertices with `h` simple holes yields
+/// `n − 2 + 2·h` triangles covering exactly the region. Rings that touch
+/// (a hole meeting the outer ring at a vertex or along an edge, a ring
+/// passing twice through one point) are triangulated; a ring that
+/// crosses itself is triangulated on a best-effort basis up to 1024
+/// points and is an error beyond.
 pub fn triangulate_polygon(
     outer: &[[f64; 2]],
     holes: &[Vec<[f64; 2]>],
 ) -> Result<Vec<[u32; 3]>, GeometryError> {
+    check_polygon(outer, holes)?;
+    triangulate_profile(&ProfileArea {
+        outer: outer.to_vec(),
+        holes: holes.to_vec(),
+    })
+}
+
+/// [`triangulate_polygon`] through the sweep-line triangulator alone —
+/// the method otherwise reserved for input the Delaunay construction
+/// gives up on. Exposed for the scaling tests and the fuzz target.
+#[doc(hidden)]
+pub fn triangulate_polygon_by_sweep(
+    outer: &[[f64; 2]],
+    holes: &[Vec<[f64; 2]>],
+) -> Result<Vec<[u32; 3]>, GeometryError> {
+    check_polygon(outer, holes)?;
+    sweep_profile(&ProfileArea {
+        outer: outer.to_vec(),
+        holes: holes.to_vec(),
+    })
+}
+
+fn check_polygon(outer: &[[f64; 2]], holes: &[Vec<[f64; 2]>]) -> Result<(), GeometryError> {
     if outer.len() < 3
         || outer
             .iter()
@@ -836,10 +869,7 @@ pub fn triangulate_polygon(
     {
         return Err(GeometryError::BadProfile);
     }
-    triangulate_profile(&ProfileArea {
-        outer: outer.to_vec(),
-        holes: holes.to_vec(),
-    })
+    Ok(())
 }
 
 #[cfg(test)]

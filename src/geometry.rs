@@ -183,6 +183,7 @@ pub mod kernel;
 mod profiles;
 pub(crate) mod session;
 mod surfaces;
+mod sweep;
 mod trim;
 
 pub use csg::{BooleanOperator, mesh_boolean};
@@ -766,14 +767,22 @@ fn half_space_parts(
                 return Err(GeometryError::BadProfile);
             }
             make_ccw(&mut ring);
-            // Ear-clip the (possibly concave) boundary polygon; each
-            // triangle becomes one convex prism piece.
-            let tris = ear_clip(
-                ring.iter()
-                    .enumerate()
-                    .map(|(i, &p)| (i as u32, p))
-                    .collect(),
-            )?;
+            // Triangulate the (possibly concave) boundary polygon; each
+            // triangle becomes one convex prism piece. Ear clipping for
+            // rings it handles quickly, the general triangulator beyond.
+            let tris = if ring.len() <= EAR_CLIP_MAX_POINTS {
+                ear_clip(
+                    ring.iter()
+                        .enumerate()
+                        .map(|(i, &p)| (i as u32, p))
+                        .collect(),
+                )?
+            } else {
+                triangulate_profile(&ProfileArea {
+                    outer: ring.clone(),
+                    holes: Vec::new(),
+                })?
+            };
             let mut regions = Vec::with_capacity(tris.len());
             for [a, b, c] in tris {
                 let tri = [ring[a as usize], ring[b as usize], ring[c as usize]];
@@ -6552,20 +6561,35 @@ fn cross2(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
     (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
 }
 
-/// Triangulate a [`ProfileArea`] cap — an outer polygon with holes — by
-/// bridging each hole into the outer boundary and ear-clipping the
-/// resulting simple polygon. Returned triangle indices address the
-/// concatenated ring points (outer first, then each hole, matching
-/// [`ProfileArea::rings`]) and wind counter-clockwise in the profile
-/// plane.
+/// Largest point count handed to the ear-clipping fallback, whose cost
+/// grows with the square (and, on malformed rings, the cube) of the
+/// point count.
+const EAR_CLIP_MAX_POINTS: usize = 1024;
+
+/// Triangulate a [`ProfileArea`] cap — an outer polygon with holes.
+/// Returned triangle indices address the concatenated ring points (outer
+/// first, then each hole, matching [`ProfileArea::rings`]) and wind
+/// counter-clockwise in the profile plane; coincident points are
+/// addressed through the first of them.
 ///
 /// This is plain computational geometry, not IFC semantics: the EXPRESS
 /// schema defines the profile *area*; how the planar caps are decomposed
-/// into triangles is an extraction choice. Ear clipping handles concave
-/// outer boundaries (which the previous cap fan did not).
+/// into triangles is an extraction choice. Three methods are tried in
+/// turn:
+///
+/// 1. constrained Delaunay ([`cdt`]) under a work allowance linear in
+///    the point count — well-shaped triangles for every input it handles
+///    in linear time, which is all ordinary faces;
+/// 2. the sweep-line triangulator ([`sweep`]): `O(n log n)` whatever the
+///    shape, exact predicates, any touching configuration — for the
+///    inputs the first method gives up on (too costly, or degenerate
+///    beyond its tolerances);
+/// 3. hole bridging + ear clipping, for small rings only: the one method
+///    that still returns triangles for a ring that crosses itself.
+///
+/// The whole chain is `O(n log n)`; a ring that crosses itself and has
+/// more than [`EAR_CLIP_MAX_POINTS`] points is [`GeometryError::BadProfile`].
 fn triangulate_profile(area: &ProfileArea) -> Result<Vec<[u32; 3]>, GeometryError> {
-    // Constrained Delaunay first (any number of holes, O(n log n));
-    // hole bridging + ear clipping when it reports a degenerate input.
     let mut pts: Vec<[f64; 2]> = Vec::with_capacity(area.point_count());
     let mut rings: Vec<Vec<u32>> = Vec::with_capacity(area.holes.len() + 1);
     for ring in area.rings() {
@@ -6576,7 +6600,25 @@ fn triangulate_profile(area: &ProfileArea) -> Result<Vec<[u32; 3]>, GeometryErro
     if let Ok(t) = cdt::triangulate(&pts, &rings) {
         return Ok(t);
     }
+    if let Ok(t) = sweep::triangulate(&pts, &rings) {
+        return Ok(t);
+    }
+    if pts.len() > EAR_CLIP_MAX_POINTS {
+        return Err(GeometryError::BadProfile);
+    }
     ear_clip_profile(area)
+}
+
+/// The sweep-line triangulation alone (see [`triangulate_profile`]).
+fn sweep_profile(area: &ProfileArea) -> Result<Vec<[u32; 3]>, GeometryError> {
+    let mut pts: Vec<[f64; 2]> = Vec::with_capacity(area.point_count());
+    let mut rings: Vec<Vec<u32>> = Vec::with_capacity(area.holes.len() + 1);
+    for ring in area.rings() {
+        let start = pts.len() as u32;
+        pts.extend_from_slice(ring);
+        rings.push((start..pts.len() as u32).collect());
+    }
+    sweep::triangulate(&pts, &rings).map_err(|_| GeometryError::BadProfile)
 }
 
 /// Hole bridging + ear clipping (the fallback of [`triangulate_profile`]).
