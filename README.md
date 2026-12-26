@@ -774,8 +774,8 @@ resident set of the whole process):
 | Spiral arm, 12 turns | 200 000 | 0.37 s | 0.22 s | 40 MiB |
 | | 500 000 | 1.9 s | 0.52 s | 98 MiB |
 | Near-collinear sliver | 500 000 | 0.14 s | 0.12 s | 122 MiB |
-| Plate with 124 610 square holes | 498 440 | 0.26 s | 0.26 s | 129 MiB |
-| Self-crossing scribble (refused) | 200 000 | 0.26 s | 0.26 s | 42 MiB |
+| Plate with 124 609 square holes | 498 440 | 0.26 s | 0.26 s | 129 MiB |
+| Self-crossing scribble (refused) | 200 000 | — | 0.26 s | 42 MiB |
 
 Every row gives `n − 2 + 2·holes` triangles whose areas sum to the
 shoelace area within 10⁻⁹ (relative). The incremental Delaunay

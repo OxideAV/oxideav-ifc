@@ -50,7 +50,7 @@
 //! the edge — is triangulated — convex
 //! single-bound loops by a fan, concave loops and faces with inner
 //! (hole) bounds by projecting onto the face plane (Newell normal) and
-//! ear-clipping hole-aware, so face holes stay open. The shared vertex
+//! triangulating hole-aware, so face holes stay open. The shared vertex
 //! table is de-duplicated by `IfcCartesianPoint` id so a point
 //! referenced by several loops contributes one mesh vertex (§8.8.3.18:
 //! "each Cartesian point shall be referenced by at least three poly
@@ -88,7 +88,7 @@
 //! arbitrary closed profiles (polyline or full-circle outer curves,
 //! with or without voids), rectangles (plain and hollow), circles
 //! (plain and hollow), and ellipses. Caps are triangulated hole-aware
-//! (hole bridging + ear clipping), so concave and holed profiles mesh
+//! (`triangulate_profile`), so concave and holed profiles mesh
 //! correctly; hole side walls are emitted for hollow / voided profiles.
 //!
 //! Boolean results (`IfcBooleanResult` / `IfcBooleanClippingResult`)
