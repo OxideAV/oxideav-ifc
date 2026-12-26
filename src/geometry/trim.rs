@@ -41,7 +41,14 @@
 //! logarithm), whether the loops bound a region or not: a loop that
 //! crosses itself, a hole outside the outer loop, loops that wander
 //! over many periods are refused at the cost of a valid face of the
-//! same size.
+//! same size. What bounds a region is decided on areas in parameter
+//! space, as for plane faces: each piece's triangles must add up to its
+//! outer boundary's area minus its holes', and several pieces filled
+//! together (even-odd) to the sum of the pieces (`pieces_are_apart`) —
+//! so no part of the surface is claimed twice. The chains the seams cut
+//! the loops into must take turns leaving and entering the fundamental
+//! rectangle. Refinement (step 3) costs time by the triangle on top,
+//! up to `VertexPool::face_triangles` for a face.
 //!
 //! The result is a closed, consistently oriented mesh when the input
 //! Brep is; a face whose loops are inconsistently oriented (a file
@@ -214,10 +221,11 @@ struct Rect {
     v1: f64,
 }
 
-/// Largest number of triangles refinement may bring one face to (all
-/// the pieces the seams cut it into together; a boundary with more
-/// points than this still gets its triangles, unrefined).
-const MAX_FACE_TRIANGLES: usize = 200_000;
+/// Largest number of triangles refinement may bring one face to unless
+/// the caller says otherwise (`VertexPool::face_triangles`): all the
+/// pieces the seams cut it into together; a boundary with more points
+/// than this still gets its triangles, unrefined.
+pub(super) const DEFAULT_FACE_TRIANGLES: usize = 200_000;
 
 /// Largest number of subdivision rounds.
 const MAX_REFINE_ROUNDS: usize = 16;
@@ -507,7 +515,19 @@ fn mesh_parameter_loops(
             }
         }
         let rect = fundamental_rect(surface, &oriented, &seam);
-        let mut pieces = clip_to_rect(&oriented, &rect, surface.period_u(), surface.period_v());
+        // The sides of the rectangle that are the loops' own range: the
+        // surface neither repeats nor ends there.
+        let open = [
+            surface.period_u().is_none() && surface.u_extent().is_none(),
+            surface.period_v().is_none() && surface.v_extent().is_none(),
+        ];
+        let mut pieces = clip_to_rect(
+            &oriented,
+            &rect,
+            surface.period_u(),
+            surface.period_v(),
+            open,
+        );
         if pieces.is_empty() && oriented.is_empty() && seam.whole_domain {
             // A closed surface with no boundary at all.
             pieces.push(Piece {
@@ -529,11 +549,12 @@ fn mesh_parameter_loops(
         }
         let mut out: Vec<[u32; 3]> = Vec::new();
         let mut failed = false;
+        let mut cut_short = false;
         for piece in &pieces {
             // What the pieces before this one left of the face's
             // triangle allowance.
-            let allowance = MAX_FACE_TRIANGLES.saturating_sub(out.len());
-            if mesh_piece(
+            let allowance = pool.face_triangles.saturating_sub(out.len());
+            match mesh_piece(
                 surface,
                 steps,
                 surface_key,
@@ -542,17 +563,19 @@ fn mesh_parameter_loops(
                 allowance,
                 pool,
                 &mut out,
-            )
-            .is_err()
-            {
-                failed = true;
-                break;
+            ) {
+                Ok(within_steps) => cut_short |= !within_steps,
+                Err(_) => {
+                    failed = true;
+                    break;
+                }
             }
         }
         if failed || out.is_empty() {
             continue;
         }
         triangles.extend(out);
+        pool.face_cut_short = cut_short;
         return Ok(());
     }
     Err(GeometryError::BadCoordinates)
@@ -821,6 +844,7 @@ fn clip_to_rect(
     rect: &Rect,
     period_u: Option<f64>,
     period_v: Option<f64>,
+    open: [bool; 2],
 ) -> Vec<Piece> {
     let mut chains: Vec<Chain> = Vec::new();
     let mut inside_loops: Vec<Vec<PVert>> = Vec::new();
@@ -844,38 +868,95 @@ fn clip_to_rect(
 
     merge_open_chains(&mut chains);
     // A chain running along the perimeter *against* its counter-
-    // clockwise direction has the region outside the rectangle (a
-    // period image of a loop that bounds the region from the other
-    // side): it contributes nothing here.
-    chains.retain(|c| {
-        // Only a chain whose every segment runs along a perimeter side
-        // (consecutive vertices on a common side) is a perimeter runner;
-        // a chord between two perimeter points crosses the interior.
-        let runs_along = c
-            .verts
-            .windows(2)
-            .all(|w| perimeter_sides(rect, w[0].uv()) & perimeter_sides(rect, w[1].uv()) != 0);
-        if !runs_along {
+    // clockwise direction has the region outside the rectangle. Along a
+    // seam it is a period image of a loop that bounds the region from
+    // the other side, and along a side where the surface ends (a pole
+    // line) it bounds nothing: it contributes nothing here. Along an
+    // `open` side — the loops' own range, as the height of a cylinder
+    // is — it is a rim wound the wrong way round: with other chains to
+    // bound a region with, it is taken the other way. The far rim of a
+    // band is its far rim whichever way it is wound, as a hole in a
+    // plane face is a hole either way.
+    let against: Vec<Option<u8>> = chains
+        .iter()
+        .map(|c| {
+            // Only a chain whose every segment runs along a perimeter
+            // side (consecutive vertices on a common side) is a
+            // perimeter runner; a chord between two perimeter points
+            // crosses the interior.
+            let runs_along = c
+                .verts
+                .windows(2)
+                .all(|w| perimeter_sides(rect, w[0].uv()) & perimeter_sides(rect, w[1].uv()) != 0);
+            if !runs_along {
+                return None;
+            }
+            let mut advance = 0.0;
+            for w in c.verts.windows(2) {
+                let (a, b) = (
+                    perimeter_param(rect, w[0].uv()),
+                    perimeter_param(rect, w[1].uv()),
+                );
+                let d = b - a;
+                // Shortest signed step around the perimeter.
+                advance += if d > 2.0 {
+                    d - 4.0
+                } else if d < -2.0 {
+                    d + 4.0
+                } else {
+                    d
+                };
+            }
+            // The sides the whole chain lies on.
+            (advance < 0.0).then(|| {
+                c.verts
+                    .iter()
+                    .fold(0xf, |sides, v| sides & perimeter_sides(rect, v.uv()))
+            })
+        })
+        .collect();
+    let others = against.iter().any(Option::is_none);
+    let mut at = 0;
+    chains.retain_mut(|c| {
+        let sides = against[at];
+        at += 1;
+        let Some(sides) = sides else {
             return true;
+        };
+        // Bottom or top: a side across `v`; left or right: across `u`.
+        let rim = (sides & 0b0101 != 0 && open[1]) || (sides & 0b1010 != 0 && open[0]);
+        if !(rim && others) {
+            return false;
         }
-        let mut advance = 0.0;
-        for w in c.verts.windows(2) {
-            let (a, b) = (
-                perimeter_param(rect, w[0].uv()),
-                perimeter_param(rect, w[1].uv()),
-            );
-            let d = b - a;
-            // Shortest signed step around the perimeter.
-            advance += if d > 2.0 {
-                d - 4.0
-            } else if d < -2.0 {
-                d + 4.0
-            } else {
-                d
-            };
+        c.verts.reverse();
+        for v in &mut c.verts {
+            if let PVert::Loop { prev, next, .. } = v {
+                core::mem::swap(prev, next);
+            }
         }
-        advance >= 0.0
+        core::mem::swap(&mut c.t_in, &mut c.t_out);
+        core::mem::swap(&mut c.closed_start, &mut c.closed_end);
+        true
     });
+    // The chains that only run along the perimeter where the surface
+    // repeats or ends (rows of vertices a caller puts on a pole line or
+    // a seam): they bound nothing by themselves. A chain along an open
+    // side is a rim of the face, and does.
+    let runner: Vec<bool> = chains
+        .iter()
+        .map(|c| {
+            let along = c
+                .verts
+                .windows(2)
+                .all(|w| perimeter_sides(rect, w[0].uv()) & perimeter_sides(rect, w[1].uv()) != 0);
+            let sides = c
+                .verts
+                .iter()
+                .fold(0xf, |sides, v| sides & perimeter_sides(rect, v.uv()));
+            let rim = (sides & 0b0101 != 0 && open[1]) || (sides & 0b1010 != 0 && open[0]);
+            along && !rim
+        })
+        .collect();
     let mut pieces: Vec<Piece> = Vec::new();
     // Perimeter-walk assembly of the crossing chains.
     let n = chains.len();
@@ -903,8 +984,11 @@ fn clip_to_rect(
         let mut poly: Vec<PVert> = Vec::new();
         let mut cur = start;
         let mut guard = 0;
+        // Whether the walk has met nothing but perimeter runners.
+        let mut idle = true;
         loop {
             used[cur] = true;
+            idle &= runner[cur];
             poly.extend(chains[cur].verts.iter().copied());
             let x = chains[cur].t_out;
             // Next chain: the smallest entry parameter after the exit,
@@ -941,8 +1025,23 @@ fn clip_to_rect(
                 let tb = (perimeter_param(rect, b.uv()) - x).rem_euclid(4.0);
                 ta.partial_cmp(&tb).unwrap_or(core::cmp::Ordering::Equal)
             });
-            if nxt == start || used[nxt] {
+            if nxt == start {
                 break;
+            }
+            if used[nxt] {
+                if idle {
+                    // A stretch of the perimeter beside a region that
+                    // is already closed: no piece.
+                    poly.clear();
+                    break;
+                }
+                // The boundary leaves the rectangle and the next chain
+                // to come back in is not the one this piece started
+                // with, but one already walked: the chains do not take
+                // turns leaving and entering, as the boundary of a
+                // region does (three rims around a cylinder wound alike
+                // would bound stacked bands).
+                return Vec::new();
             }
             cur = nxt;
             guard += 1;
@@ -1032,7 +1131,74 @@ fn clip_to_rect(
             None => return Vec::new(),
         }
     }
+    if pieces.len() > 1 && !pieces_are_apart(&pieces) {
+        return Vec::new();
+    }
     pieces
+}
+
+/// Whether several pieces bound a region between them: no piece's
+/// boundary crossing another's, none inside another.
+///
+/// The test is the plane faces' one, on areas (see `RegionArea`): every
+/// ring of every piece is filled together by the even-odd rule, and the
+/// fill must add up to the pieces' own areas — each outer ring's minus
+/// its holes'. Where two pieces overlap, the fill has that part not at
+/// all (or once, inside a hole) and the sum of their areas has it twice.
+/// One piece alone needs no such test: its triangulation is checked
+/// against its area when it is meshed, and that tells a hole across its
+/// outer ring. Several pieces are each a region; only this tells that
+/// they are not one on top of the other — a hole that sticks out of its
+/// outer loop across a seam comes back as a piece covering the rest of
+/// the surface, the outer loop within it.
+fn pieces_are_apart(pieces: &[Piece]) -> bool {
+    let count: usize = pieces
+        .iter()
+        .map(|p| p.outer.len() + p.holes.iter().map(Vec::len).sum::<usize>())
+        .sum();
+    let mut pts: Vec<[f64; 2]> = Vec::with_capacity(count);
+    let mut rings: Vec<Vec<u32>> = Vec::new();
+    // Twice the area the pieces claim, and the sums it is rounded from.
+    let (mut claimed, mut total, mut perimeter) = (0.0, 0.0, 0.0);
+    let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+    // Areas are summed about one point of the rings, so parameters far
+    // from zero lose no digits to cancellation.
+    let origin = pieces[0].outer.first().map_or([0.0, 0.0], PVert::uv);
+    for piece in pieces {
+        for (sign, ring) in
+            core::iter::once((1.0, &piece.outer)).chain(piece.holes.iter().map(|h| (-1.0, h)))
+        {
+            let start = pts.len() as u32;
+            let mut doubled = 0.0;
+            for (i, v) in ring.iter().enumerate() {
+                let (a, b) = (v.uv(), ring[(i + 1) % ring.len()].uv());
+                let (ax, ay) = (a[0] - origin[0], a[1] - origin[1]);
+                let (bx, by) = (b[0] - origin[0], b[1] - origin[1]);
+                doubled += ax * by - bx * ay;
+                perimeter += (bx - ax).abs() + (by - ay).abs();
+                for k in 0..2 {
+                    lo[k] = lo[k].min(a[k]);
+                    hi[k] = hi[k].max(a[k]);
+                }
+                pts.push(a);
+            }
+            claimed += sign * doubled.abs();
+            total += doubled.abs();
+            rings.push((start..pts.len() as u32).collect());
+        }
+    }
+    let Ok(tris) = super::sweep::triangulate(&pts, &rings) else {
+        // Two boundaries cross.
+        return false;
+    };
+    let mut filled = 0.0;
+    for t in &tris {
+        let (a, b, c) = (pts[t[0] as usize], pts[t[1] as usize], pts[t[2] as usize]);
+        filled += (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+    }
+    let extent = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(0.0);
+    // (A sum that is not finite fails the comparison.)
+    (filled - claimed).abs() <= 1e-9 * total + 8e-12 * extent * perimeter
 }
 
 /// How many edges of `poly` a ray from `p` towards `+u` crosses (the
@@ -1791,7 +1957,8 @@ fn span_in_steps(steps: (Option<f64>, Option<f64>), a: Uv, b: Uv) -> f64 {
 /// `steps` is the largest parameter span a mesh edge may cover in `u`
 /// / `v` (`ParamSurface::step` unless the caller overrides the
 /// density); refinement stops once the piece has more than `allowance`
-/// triangles.
+/// triangles. `Ok(false)` when it was stopped with edges still longer
+/// than the steps.
 ///
 /// The boundary polygon is triangulated over its own vertices and the
 /// triangles are bisected along every edge that spans more than a step.
@@ -1817,7 +1984,7 @@ fn mesh_piece(
     allowance: usize,
     pool: &mut VertexPool,
     out: &mut Vec<[u32; 3]>,
-) -> Result<(), GeometryError> {
+) -> Result<bool, GeometryError> {
     let (su, sv) = surface.metric();
     // Local vertex table.
     let mut verts = LocalVerts {
@@ -1926,18 +2093,33 @@ fn mesh_piece(
     let boundary = verts.len();
     // A densely sampled boundary: many vertices for its length in
     // steps, around a region more than a step across (one within a step
-    // needs no refining whatever its triangles).
+    // needs no refining whatever its triangles). A boundary that winds
+    // back and forth — the teeth of a comb, a zigzag — is long without
+    // being coarse: its length is then taken to be no more than the way
+    // around the region's extent. (Unless many of its edges run further
+    // than a step along the parameter the dense method sweeps: the two
+    // sides of a spike lying that way are bisected each on its own, and
+    // the sweep would join one side's long pieces to the other's
+    // points in between.)
     let dense = {
         // Counted over the face's own loop edges: a seam or a pole line
         // the clipping added is no sampled boundary.
-        let (mut loop_steps, mut loop_edges) = (0.0, 0usize);
+        let (mut loop_steps, mut loop_edges, mut long_edges) = (0.0, 0usize, 0usize);
+        // The parameter [`dense_triangulation`] sweeps along, and its
+        // step.
+        let swept_step = step_u.map(|s| (0, s)).or(step_v.map(|s| (1, s)));
         for ring in &rings {
             for i in 0..ring.len() {
                 let (a, b) = (ring[i] as usize, ring[(i + 1) % ring.len()] as usize);
                 if matches!(verts.kinds[a], Local::Grid) || matches!(verts.kinds[b], Local::Grid) {
                     continue;
                 }
-                loop_steps += span_in_steps(steps, verts.uvs[a], verts.uvs[b]);
+                let span = span_in_steps(steps, verts.uvs[a], verts.uvs[b]);
+                loop_steps += span;
+                long_edges +=
+                    usize::from(swept_step.is_some_and(|(k, s)| {
+                        (verts.uvs[a][k] - verts.uvs[b][k]).abs() > s * 1.0001
+                    }));
                 loop_edges += 1;
             }
         }
@@ -1948,12 +2130,21 @@ fn mesh_piece(
                 hi[k] = hi[k].max(uv[k]);
             }
         }
+        if long_edges <= loop_edges / 8 {
+            let along = |k: usize, step: Option<f64>| step.map_or(0.0, |s| (hi[k] - lo[k]) / s);
+            let around = 2.0 * (along(0, step_u) + along(1, step_v));
+            // (Not a number for an empty or unbounded extent: `min`
+            // then keeps the length.)
+            loop_steps = loop_steps.min(around);
+        }
         loop_edges as f64 > DENSE_VERTICES_PER_STEP * loop_steps + 64.0 && too_long(lo, hi)
     };
     // What a piece may grow to whatever the face's allowance says: a
     // boundary of many points is not left with its long edges whole.
     let roomy = |count: usize| allowance.max(count + count / 4);
     let mut limit = allowance;
+    // Whether the dense method had the vertices for all its strips.
+    let strips_whole = core::cell::Cell::new(true);
     // The triangulation made for a dense boundary, refined.
     let swept = |limit: &mut usize,
                  verts: &mut LocalVerts,
@@ -1961,7 +2152,8 @@ fn mesh_piece(
      -> Option<Vec<[u32; 3]>> {
         let extra = roomy(boundary) - boundary;
         match dense_triangulation(surface, steps, &rings, extra, midpoints, verts) {
-            Some(mut tris) => {
+            Some((mut tris, whole)) => {
+                strips_whole.set(whole);
                 *limit = roomy(tris.len());
                 refine(&mut tris, *limit, verts, midpoints);
                 Some(tris)
@@ -1999,7 +2191,7 @@ fn mesh_piece(
                 // configuration (in the metric-scaled parameter space)
                 // before refining, so subdivision starts from
                 // well-shaped triangles.
-                delaunay_flips(&mut tris, &verts.uvs, surface, &HashMap::new(), None);
+                delaunay_flips(&mut tris, &verts.uvs, surface, &HashMap::new(), None, None);
                 tris
             };
             let mut tris = first_triangles(&verts);
@@ -2027,17 +2219,28 @@ fn mesh_piece(
     };
 
     // Conform every edge to the midpoints its neighbours inserted.
-    let mut conformed = conform(tris, &midpoints, verts.len())?;
+    let mut conformed = conform(tris, &midpoints, verts.len(), pool.face_triangles)?;
 
     // Refinement splits only the too-long edges, which leaves the
     // diagonals of the split triangles arbitrary: flip again. (Not the
     // swept triangles: across the sweep they are as short as the
     // boundary allows, and flipping for shape would lengthen them.)
     if !from_sweep {
-        delaunay_flips(&mut conformed, &verts.uvs, surface, &midpoints, Some(steps));
+        delaunay_flips(
+            &mut conformed,
+            &verts.uvs,
+            surface,
+            &midpoints,
+            Some(steps),
+            None,
+        );
     }
 
     let conformed = upright_triangles(conformed, surface, steps, limit, &mut midpoints, &mut verts);
+    // Whether refinement got to the end: no edge left longer than a
+    // step (the allowance, or the round limit, stops it short), and no
+    // strip left uncut.
+    let within_steps = !any_too_long(&conformed, &verts) && (strips_whole.get() || !from_sweep);
 
     // Emit with welding and chord registration.
     let LocalVerts { kinds, uvs, pos } = verts;
@@ -2087,7 +2290,7 @@ fn mesh_piece(
             out.push([a, b, c]);
         }
     }
-    Ok(())
+    Ok(within_steps)
 }
 
 /// One refinement round: every triangle edge `split` selects is cut at
@@ -2156,6 +2359,7 @@ fn conform(
     tris: Vec<[u32; 3]>,
     midpoints: &HashMap<(u32, u32), u32>,
     vertex_count: usize,
+    face_triangles: usize,
 ) -> Result<Vec<[u32; 3]>, GeometryError> {
     let mut conformed: Vec<[u32; 3]> = Vec::with_capacity(tris.len());
     let mut stack = tris;
@@ -2174,7 +2378,11 @@ fn conform(
         if !split {
             conformed.push(t);
         }
-        if conformed.len() + stack.len() > MAX_FACE_TRIANGLES * 4 + 4 * vertex_count {
+        if conformed.len() + stack.len()
+            > face_triangles
+                .saturating_mul(4)
+                .saturating_add(4 * vertex_count)
+        {
             return Err(GeometryError::BadCoordinates);
         }
     }
@@ -2184,8 +2392,10 @@ fn conform(
 /// Rounds of [`upright_triangles`], each halving the offending spans.
 const MAX_UPRIGHT_ROUNDS: usize = 6;
 
-/// Most triangles [`upright_triangles`] goes over, all rounds together
-/// (each round re-pairs the whole piece).
+/// Most triangles [`upright_triangles`] re-pairs as a whole piece, all
+/// rounds together. Past that, a round re-pairs only around the vertices
+/// it made and the next looks only at the triangles those touch, so a
+/// large mesh costs a round in proportion to what is mended.
 const MAX_UPRIGHT_WORK: usize = 1 << 17;
 
 /// The smallest span, in steps, an edge is still bisected at to stand a
@@ -2257,18 +2467,26 @@ fn upright_triangles(
             (l > 1e-6 * len(du) * len(dv)).then(|| [n[0] / l, n[1] / l, n[2] / l])
         })
     };
-    // The pass mends a few triangles; it is not allowed to remesh, nor
-    // to re-pair a large mesh round after round.
+    // The pass mends a few triangles; it is not allowed to remesh.
     let allowance = allowance.min(tris.len() + tris.len() / 2 + 1024);
     let mut on_cut: Vec<bool> = Vec::new();
     let mut flipped_over = 0usize;
+    // Past the whole-piece allowance, the first vertex the round before
+    // made: only triangles with a newer corner are looked at again.
+    let mut newer: Option<usize> = None;
     for _ in 0..MAX_UPRIGHT_ROUNDS {
         flipped_over += tris.len();
-        if tris.len() > allowance || flipped_over > MAX_UPRIGHT_WORK {
+        if tris.len() > allowance {
             break;
         }
+        let local = flipped_over > MAX_UPRIGHT_WORK;
         let mut cut: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
         for t in &tris {
+            if let Some(first) = newer
+                && t.iter().all(|&v| (v as usize) < first)
+            {
+                continue;
+            }
             let [a, b, c] = t.map(|i| verts.pos[i as usize]);
             let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
             let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
@@ -2338,11 +2556,27 @@ fn upright_triangles(
         // leaves no hanging vertex; and no edge that is left has a
         // midpoint on record (the triangles were conformed on entry, and
         // no flip makes an edge that has one).
+        let made_from = verts.len();
         let (next, _) = split_round(&tris, surface, midpoints, verts, &|_, a, b| {
             on_cut[a as usize] && on_cut[b as usize] && cut.contains(&(a.min(b), a.max(b)))
         });
         tris = next;
-        delaunay_flips(&mut tris, &verts.uvs, surface, midpoints, Some(steps));
+        if local {
+            let seeds: Vec<usize> = (0..tris.len())
+                .filter(|&i| tris[i].iter().any(|&v| v as usize >= made_from))
+                .collect();
+            delaunay_flips(
+                &mut tris,
+                &verts.uvs,
+                surface,
+                midpoints,
+                Some(steps),
+                Some(&seeds),
+            );
+            newer = Some(made_from);
+        } else {
+            delaunay_flips(&mut tris, &verts.uvs, surface, midpoints, Some(steps), None);
+        }
     }
     tris
 }
@@ -2351,8 +2585,9 @@ fn upright_triangles(
 /// the one before.
 const MAX_SLIT_GRADING: usize = 16;
 
-/// Largest number of interior points [`dense_triangulation`] places.
-const MAX_DENSE_INTERIOR_POINTS: usize = 100_000;
+/// Most strips [`cut_into_strips`] cuts a piece into (its vertices are
+/// bounded by the face's triangle allowance).
+const MAX_STRIPS: usize = 100_000;
 
 /// A first triangulation for a piece whose boundary is sampled much more
 /// finely than the surface steps: no triangle spans much more than a
@@ -2377,8 +2612,10 @@ const MAX_DENSE_INTERIOR_POINTS: usize = 100_000;
 ///   a slit, so no triangle is taller than a strip.
 ///
 /// Returns counter-clockwise triangles over the local vertices (new
-/// ones appended to `verts`), or `None` when the sweep refuses the
-/// rings.
+/// ones appended to `verts`) and whether the strips were all cut (not
+/// when `extra_points` ran out: the triangles then span several steps
+/// across the sweep, and bisecting them leaves slivers along it), or
+/// `None` when the sweep refuses the rings.
 fn dense_triangulation(
     surface: &ParamSurface,
     steps: (Option<f64>, Option<f64>),
@@ -2386,7 +2623,7 @@ fn dense_triangulation(
     extra_points: usize,
     midpoints: &mut HashMap<(u32, u32), u32>,
     verts: &mut LocalVerts,
-) -> Option<Vec<[u32; 3]>> {
+) -> Option<(Vec<[u32; 3]>, bool)> {
     let step = [steps.0, steps.1];
     let too_long =
         |a: Uv, b: Uv| (0..2).any(|k| step[k].is_some_and(|s| (a[k] - b[k]).abs() > s * 1.0001));
@@ -2416,8 +2653,9 @@ fn dense_triangulation(
     // Strips across the sweep, when that direction is curved too. (Cut
     // before any edge is bisected: a seam then gets its vertices where
     // the strips end, the same on both of its sides.)
+    let mut whole = true;
     if let (Some(sa), Some(so)) = (step[axis], step[other]) {
-        cut_into_strips(surface, &mut split, axis, sa, so, extra_points, verts);
+        whole = cut_into_strips(surface, &mut split, axis, sa, so, extra_points, verts);
     }
 
     // Bisect the long boundary edges: those over a step, and those much
@@ -2502,7 +2740,7 @@ fn dense_triangulation(
             t.swap(1, 2);
         }
     }
-    Some(tris)
+    Some((tris, whole))
 }
 
 /// Cut the region inside `rings` into strips along `axis`, at most one
@@ -2514,7 +2752,8 @@ fn dense_triangulation(
 /// (and closer ones towards its ends, down to the boundary's own
 /// spacing). A slit is a ring that goes along the stretch and back. At most
 /// `most` vertices are added; a line that would exceed that, or whose
-/// crossings do not pair up, is left out.
+/// crossings do not pair up, is left out. `false` when some line was
+/// left out for want of vertices.
 fn cut_into_strips(
     surface: &ParamSurface,
     rings: &mut Vec<Vec<u32>>,
@@ -2523,7 +2762,7 @@ fn cut_into_strips(
     so: f64,
     most: usize,
     verts: &mut LocalVerts,
-) {
+) -> bool {
     let other = 1 - axis;
     let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
     for &i in rings.iter().flatten() {
@@ -2544,18 +2783,18 @@ fn cut_into_strips(
             (lo[other] / so).floor() + 1.0,
             (hi[other] / so).ceil() - 1.0,
         );
-        let few = last - first < MAX_DENSE_INTERIOR_POINTS as f64;
+        let few = last - first < MAX_STRIPS as f64;
         if !few {
-            return;
+            return false;
         }
         (0..(last - first + 1.0).max(0.0) as usize)
             .map(|r| (first + r as f64) * so)
             .collect()
     } else {
         let strips = ((hi[other] - lo[other]) / so * (1.0 - 1e-9)).ceil();
-        let few = strips < MAX_DENSE_INTERIOR_POINTS as f64;
+        let few = strips < MAX_STRIPS as f64;
         if !few {
-            return;
+            return false;
         }
         let strips = strips.max(1.0) as usize;
         (1..strips)
@@ -2564,10 +2803,15 @@ fn cut_into_strips(
     };
     let rows = levels.len();
     let columns = ((hi[axis] - lo[axis]) / sa).max(1.0);
-    let most = most.min(MAX_DENSE_INTERIOR_POINTS);
-    if !(rows >= 1 && rows as f64 * (columns + 2.0) <= most as f64) {
-        return;
+    if rows == 0 {
+        return true;
     }
+    if rows as f64 * (columns + 2.0) > most as f64 {
+        return false;
+    }
+    // Whether every line was cut along: one left out for want of
+    // vertices leaves triangles as tall as two strips, or more.
+    let mut whole = true;
     let (mu, mv) = surface.metric();
     let metric = [mu, mv];
 
@@ -2595,7 +2839,7 @@ fn cut_into_strips(
             let to = levels.partition_point(|&l| l < high);
             for (row, &level) in levels.iter().enumerate().take(to).skip(from) {
                 if left == 0 {
-                    return;
+                    return false;
                 }
                 left -= 1;
                 let t = (level - a[other]) / (b[other] - a[other]);
@@ -2624,11 +2868,14 @@ fn cut_into_strips(
                 ((pair[1].x - 0.5 * sa) / sa).floor(),
             );
             let between = (k1 - k0 + 1.0).max(0.0);
-            let most_here = between + 8.0 + 2.0 * MAX_SLIT_GRADING as f64;
-            if !(pair[1].x > pair[0].x && most_here <= budget as f64) {
+            if pair[1].x <= pair[0].x {
                 continue;
             }
-            budget -= most_here as usize;
+            // (The grid points alone must fit before any is listed.)
+            if between + 2.0 > budget as f64 {
+                whole = false;
+                continue;
+            }
             // The crossing's vertex: an end of the edge when the line
             // passes through it, a new vertex on the edge otherwise.
             let mut end = |c: &Crossing, verts: &mut LocalVerts| -> u32 {
@@ -2719,6 +2966,12 @@ fn cut_into_strips(
                 last = x;
             }
             let positions = spaced;
+            // What the slit adds: its inner points and its two ends.
+            if positions.len() + 2 > budget {
+                whole = false;
+                continue;
+            }
+            budget -= positions.len() + 2;
             let mut path: Vec<u32> = vec![end(&pair[0], verts)];
             for x in positions {
                 let mut uv = [0.0; 2];
@@ -2755,6 +3008,7 @@ fn cut_into_strips(
         *ring = out;
     }
     rings.extend(slits);
+    whole
 }
 
 /// Flip interior edges of a parameter-space triangulation until every
@@ -2769,13 +3023,17 @@ fn cut_into_strips(
 /// its corner. A diagonal between two parameter images of one surface
 /// point (seam or pole) is never created either — it would weld to
 /// nothing, nor is one that refinement already subdivided (`split`:
-/// its midpoint vertex sits on that segment). Bounded in flips.
+/// its midpoint vertex sits on that segment). Bounded in flips: 32 per
+/// triangle looked at, a million at most. With `seeds`, only those
+/// triangles are looked at to begin with (and whatever a flip changes):
+/// the regrouping around a few new vertices of a large mesh.
 fn delaunay_flips(
     tris: &mut [[u32; 3]],
     uvs: &[Uv],
     surface: &ParamSurface,
     split: &HashMap<(u32, u32), u32>,
     steps: Option<(Option<f64>, Option<f64>)>,
+    seeds: Option<&[usize]>,
 ) {
     // After refinement, a flip may not trade a diagonal within the
     // refinement steps for one that exceeds them (the parameter-space
@@ -2810,27 +3068,38 @@ fn delaunay_flips(
         det - 1e-9 * size2 * size2
     };
     // Lawson's walk from a fan can take O(n²) flips on n triangles.
-    let n = tris.len();
+    let n = seeds.map_or(tris.len(), <[usize]>::len);
     let mut budget = (n * 32).clamp(64, 1 << 20);
-    // Directed edge → triangle owning it, maintained across flips.
-    let mut owner: HashMap<(u32, u32), usize> = HashMap::with_capacity(tris.len() * 3);
-    for (ti, t) in tris.iter().enumerate() {
-        for i in 0..3 {
-            owner.insert((t[i], t[(i + 1) % 3]), ti);
-        }
-    }
+    // Per triangle and edge slot (the edge from corner `i` to the next),
+    // the triangle on the edge's other side, maintained across flips: a
+    // flip then costs a handful of array writes, where looking the
+    // neighbour up by its edge cost several times the arithmetic.
+    let mut across = triangle_neighbours(tris, uvs.len());
+    // The slot of `t` whose edge starts at vertex `v`.
+    let slot = |t: &[u32; 3], v: u32| (0..3).find(|&k| t[k] == v);
     // Lawson's walk: every triangle is checked, and a flip re-queues
     // the two triangles it changed.
-    let mut queued = vec![true; tris.len()];
-    let mut stack: Vec<usize> = (0..tris.len()).rev().collect();
+    let (mut queued, mut stack) = match seeds {
+        None => (vec![true; tris.len()], (0..tris.len()).rev().collect()),
+        Some(seeds) => {
+            let mut queued = vec![false; tris.len()];
+            for &ti in seeds {
+                queued[ti] = true;
+            }
+            let stack: Vec<usize> = seeds.iter().rev().copied().collect();
+            (queued, stack)
+        }
+    };
     while let Some(ti) = stack.pop() {
         queued[ti] = false;
         for i in 0..3 {
             let t = tris[ti];
             let (a, b, c) = (t[i], t[(i + 1) % 3], t[(i + 2) % 3]);
-            let Some(&tj) = owner.get(&(b, a)) else {
+            let tj = across[ti][i];
+            if tj == NO_TRIANGLE {
                 continue; // boundary edge
-            };
+            }
+            let tj = tj as usize;
             if tj == ti {
                 continue;
             }
@@ -2854,7 +3123,7 @@ fn delaunay_flips(
             if incircle(pa, pb, pc, pd) <= 0.0 {
                 continue;
             }
-            if split.contains_key(&(c.min(d), c.max(d))) {
+            if !split.is_empty() && split.contains_key(&(c.min(d), c.max(d))) {
                 continue;
             }
             if too_long(c, d) && !too_long(a, b) {
@@ -2871,18 +3140,30 @@ fn delaunay_flips(
                     continue; // the new diagonal would cross a crease
                 }
             }
-            // Flip: (a b c) + (b a d) → (a d c) + (d b c).
-            for old in [t, u] {
-                for e in 0..3 {
-                    owner.remove(&(old[e], old[(e + 1) % 3]));
-                }
-            }
+            // Flip: (a b c) + (b a d) → (a d c) + (d b c). The four
+            // outer edges keep their far sides; two of them change the
+            // triangle they belong to.
+            let beyond_bc = across[ti][(i + 1) % 3];
+            let beyond_ca = across[ti][(i + 2) % 3];
+            let beyond_ad = across[tj][(k + 1) % 3];
+            let beyond_db = across[tj][(k + 2) % 3];
             tris[ti] = [a, d, c];
             tris[tj] = [d, b, c];
-            for (idx, fresh) in [(ti, tris[ti]), (tj, tris[tj])] {
-                for e in 0..3 {
-                    owner.insert((fresh[e], fresh[(e + 1) % 3]), idx);
+            across[ti] = [beyond_ad, tj as u32, beyond_ca];
+            across[tj] = [beyond_db, beyond_bc, ti as u32];
+            // The far side of a → d now faces `ti`, that of b → c `tj`.
+            for (far, from, to, start) in [(beyond_ad, tj, ti, d), (beyond_bc, ti, tj, c)] {
+                if far == NO_TRIANGLE {
+                    continue;
                 }
+                let far = far as usize;
+                if let Some(e) = slot(&tris[far], start)
+                    && across[far][e] == from as u32
+                {
+                    across[far][e] = to as u32;
+                }
+            }
+            for idx in [ti, tj] {
                 if !queued[idx] {
                     queued[idx] = true;
                     stack.push(idx);
@@ -2895,6 +3176,67 @@ fn delaunay_flips(
             break;
         }
     }
+}
+
+/// No triangle on the other side of an edge.
+const NO_TRIANGLE: u32 = u32::MAX;
+
+/// For every triangle and edge slot (the directed edge from corner `i`
+/// to the next), the triangle that has the opposite directed edge, or
+/// [`NO_TRIANGLE`]. An edge more than two triangles share — no proper
+/// triangulation has one — goes to the last triangle listed with its
+/// reverse. Linear in the triangles (times a logarithm of the largest
+/// fan around one vertex).
+fn triangle_neighbours(tris: &[[u32; 3]], vertex_count: usize) -> Vec<[u32; 3]> {
+    // The directed edges filed under their start vertex, in triangle
+    // order: the reverse of `a → b` is looked for among the few edges
+    // that start at `b`, with no hashing.
+    let mut start = vec![0u32; vertex_count + 1];
+    for t in tris {
+        for &v in t {
+            start[v as usize + 1] += 1;
+        }
+    }
+    for v in 0..vertex_count {
+        start[v + 1] += start[v];
+    }
+    let mut free = start.clone();
+    // (End vertex, triangle) of each edge.
+    let mut ends: Vec<(u32, u32)> = vec![(0, 0); tris.len() * 3];
+    for (ti, t) in tris.iter().enumerate() {
+        for i in 0..3 {
+            let slot = &mut free[t[i] as usize];
+            ends[*slot as usize] = (t[(i + 1) % 3], ti as u32);
+            *slot += 1;
+        }
+    }
+    // A vertex with many edges (the hub of a fan) has them sorted, to
+    // be bisected.
+    const SCANNED: usize = 16;
+    for v in 0..vertex_count {
+        let from = &mut ends[start[v] as usize..start[v + 1] as usize];
+        if from.len() > SCANNED {
+            from.sort_unstable();
+        }
+    }
+    let mut across = vec![[NO_TRIANGLE; 3]; tris.len()];
+    for (ti, t) in tris.iter().enumerate() {
+        for i in 0..3 {
+            let (a, b) = (t[i], t[(i + 1) % 3]);
+            let from = &ends[start[b as usize] as usize..start[b as usize + 1] as usize];
+            // The last triangle with the edge `b → a`.
+            let found = if from.len() > SCANNED {
+                let end = from.partition_point(|e| e.0 <= a);
+                (end > 0 && from[end - 1].0 == a).then(|| from[end - 1].1)
+            } else {
+                from.iter().rev().find(|e| e.0 == a).map(|e| e.1)
+            };
+            if let Some(tj) = found {
+                across[ti][i] = tj;
+            }
+        }
+    }
+    across
 }
 
 /// The (shared) midpoint vertex of local edge `a–b` (see [`edge_point`]).

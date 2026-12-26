@@ -30,8 +30,11 @@
 //! A face costs `O(n log n)` in its boundary points `n` whether it is
 //! meshed or refused, on every path. What is refused: a loop that
 //! crosses itself, a hole that is not inside the outer loop, holes that
-//! overlap — see [`FaceMesher::add_planar_face`] and
-//! [`FaceMesher::add_surface_face`].
+//! overlap, loops that claim a part of a surface twice — see
+//! [`FaceMesher::add_planar_face`] and [`FaceMesher::add_surface_face`].
+//! Refining a curved face to its surface's steps costs time by the
+//! triangle on top of that; [`FaceLimits`] bounds it per face and
+//! [`FaceMesher::last_face`] reports it.
 //!
 //! Nothing here reads a [`StepFile`](crate::StepFile); every input is a
 //! number, a [`Transform`] frame or a vertex id from the mesher.
@@ -39,8 +42,9 @@
 use super::bspline;
 use super::surfaces::{ElementarySurface, ParamSurface, SurfaceKind};
 use super::{
-    GeometryError, ProfileArea, Transform, TriMesh, VertexPool, cross_raw, dot_raw, normalise,
-    sweep_profile, triangulate_face_3d, triangulate_profile, trim,
+    GeometryError, ProfileArea, Transform, TriMesh, VertexPool, cross_raw, dot_raw, loop_perimeter,
+    newell_normal, no_net_area, normalise, sweep_profile, triangulate_face_3d, triangulate_profile,
+    trim,
 };
 
 /// Default angular density: the circle segment count the IFC
@@ -456,10 +460,35 @@ impl Surface {
     }
 
     /// Derive the refinement density from a chordal tolerance (largest
-    /// distance between a mesh edge and the surface, in model units)
-    /// and an angular cap (largest turn of an angular parameter per mesh
-    /// edge, radians). `size_hint` bounds the extent of the faces on the
+    /// distance between the mesh and the surface, in model units) and an
+    /// angular cap (largest turn of an angular parameter per mesh edge,
+    /// radians). `size_hint` bounds the extent of the faces on the
     /// surface (used where the curvature varies, e.g. along a cone).
+    ///
+    /// The mesh's vertices are on the surface and its triangles within
+    /// `tolerance` of it, so a face's mesh encloses a volume within
+    /// `tolerance` times the face's area of the surface's, and its area
+    /// falls short by at most the same proportion as the chords do. On a
+    /// surface curved along both parameters (a sphere, a torus, a
+    /// B-spline patch) each parameter's step is derived from half the
+    /// tolerance: an edge across both steps departs from the surface by
+    /// the two sagittas together. Two things are outside this bound.
+    /// A step is never finer than one degree (a 360th of a turn), so a
+    /// tolerance below 0.004 % of the radius (0.002 % on a sphere or
+    /// torus) is not reached. And a part of a face thinner than the
+    /// tolerance — a band whose two sides are closer than the sagitta of
+    /// the edges along them — is meshed by triangles that can lean up to
+    /// 18° off the surface before their long edge is cut again (see
+    /// [`FaceMesher::add_surface_face`]): within `tolerance` of it still,
+    /// with up to 5 % more area on those triangles.
+    ///
+    /// Without this call a surface is meshed at fixed steps — 7.5° (a
+    /// 48th of a turn) of each angular parameter, a 24th of a B-spline
+    /// patch's range: a chord error of 0.21 % of the radius on a
+    /// cylinder or cone, twice that on a sphere or torus, whose solids
+    /// then come out up to 0.9 % short in volume (a whole sphere; more,
+    /// in proportion, for a shallow cap, whose volume is small for its
+    /// area).
     pub fn with_chordal_tolerance(self, tolerance: f64, max_angle: f64, size_hint: f64) -> Self {
         if !(tolerance > 0.0 && tolerance.is_finite()) {
             return self;
@@ -480,6 +509,13 @@ impl Surface {
 }
 
 /// Tolerance-driven refinement steps for one parameterisation.
+///
+/// Where the surface curves along one parameter only, an edge sags from
+/// it by the sagitta of that parameter's step, which is given the whole
+/// tolerance. Where it curves along both (a sphere, a torus, a B-spline
+/// patch), an edge running across a cell of the two steps — and the
+/// middle of the triangle under it — departs by up to the two sagittas
+/// together: each step is then given half the tolerance.
 fn chordal_steps(
     s: &ParamSurface,
     tol: f64,
@@ -487,13 +523,14 @@ fn chordal_steps(
     size_hint: f64,
 ) -> (Option<f64>, Option<f64>) {
     let ang = |r: f64| Some(angular_step(r, tol, max_angle));
+    let half = |r: f64| Some(angular_step(r, 0.5 * tol, max_angle));
     match s {
         ParamSurface::Elementary(e) => match e.kind {
             SurfaceKind::Plane => (None, None),
             SurfaceKind::Cylinder { radius } => (ang(radius), None),
             SurfaceKind::Cone { radius, tan } => (ang(radius + size_hint * tan.abs()), None),
-            SurfaceKind::Sphere { radius } => (ang(radius), ang(radius)),
-            SurfaceKind::Torus { major, minor } => (ang(major + minor), ang(minor)),
+            SurfaceKind::Sphere { radius } => (half(radius), half(radius)),
+            SurfaceKind::Torus { major, minor } => (half(major + minor), half(minor)),
         },
         ParamSurface::BSpline { surface, .. } => bspline_steps(surface, tol),
         ParamSurface::Revolution { profile, .. } => {
@@ -544,6 +581,15 @@ fn bspline_steps(surface: &bspline::BSplineSurface, tol: f64) -> (Option<f64>, O
             }
         }
     }
+    // Curved both ways — each direction bent enough to need more than
+    // the coarsest step: half the tolerance to each (an edge across a
+    // cell sags by both).
+    let bends = |dd: f64, lo: f64, hi: f64| dd > 0.0 && (8.0 * tol / dd).sqrt() < 0.5 * (hi - lo);
+    let tol = if bends(max_uu, u0, u1) && bends(max_vv, v0, v1) {
+        0.5 * tol
+    } else {
+        tol
+    };
     let step = |dd: f64, lo: f64, hi: f64, degree: usize| -> Option<f64> {
         let span = hi - lo;
         if span.is_nan() || span <= 0.0 {
@@ -564,6 +610,85 @@ fn bspline_steps(surface: &bspline::BSplineSurface, tol: f64) -> (Option<f64>, O
     (step(max_uu, u0, u1, pu), step(max_vv, v0, v1, pv))
 }
 
+/// What one face may cost — see [`FaceMesher::set_face_limits`].
+///
+/// A face's boundary costs time in proportion to its points (times a
+/// logarithm) whatever its shape. A curved face is then refined until no
+/// mesh edge spans more than the surface's [`Surface::param_steps`], and
+/// that work follows the triangles it makes, not the boundary: a spike
+/// five steps long takes some forty triangles for its two points.
+/// [`FaceLimits::max_triangles`] bounds it before it is spent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FaceLimits {
+    max_triangles: usize,
+}
+
+impl Default for FaceLimits {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FaceLimits {
+    /// The limits a new [`FaceMesher`] has: 200 000 triangles a face.
+    pub fn new() -> Self {
+        Self {
+            max_triangles: trim::DEFAULT_FACE_TRIANGLES,
+        }
+    }
+
+    /// Stop refining a curved face once it has more than `max_triangles`
+    /// triangles. The face is still meshed, over all its boundary
+    /// points, and its count can pass the limit: a round of subdivision
+    /// is finished once begun and can quadruple what it started from,
+    /// and a boundary of more points than the limit is allowed its own
+    /// triangles and a quarter again before the last round. A face
+    /// comes out with under eight times the larger of the limit and its
+    /// boundary point count, and takes time in proportion to that (a
+    /// face that runs out of triangles is started over by a method that
+    /// needs fewer, so the triangles discarded are paid for too).
+    /// Whether the limit cut the face short is in
+    /// [`FaceMesher::last_face`].
+    pub fn with_max_triangles(mut self, max_triangles: usize) -> Self {
+        self.max_triangles = max_triangles;
+        self
+    }
+
+    /// The triangle count refinement of one face stops at.
+    pub fn max_triangles(&self) -> usize {
+        self.max_triangles
+    }
+}
+
+/// What the face last added to a [`FaceMesher`] came to — see
+/// [`FaceMesher::last_face`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct FaceReport {
+    triangles: usize,
+    within_steps: bool,
+}
+
+impl FaceReport {
+    /// The triangles the face added (none when it was refused).
+    pub fn triangles(&self) -> usize {
+        self.triangles
+    }
+
+    /// Whether the face was meshed to the surface's steps: `false` when
+    /// [`FaceLimits::max_triangles`] stopped the refinement with edges
+    /// still longer than a step (or the face was refused). Such a mesh
+    /// covers the face's region of the parameter plane and is closed
+    /// along its boundary, but cuts across the surface where it was not
+    /// refined: its area and distance from the surface are not bounded
+    /// by the steps. A plane face has no steps and is always within
+    /// them.
+    pub fn within_steps(&self) -> bool {
+        self.within_steps
+    }
+}
+
 /// The vertex pool + triangle list a shell (or a set of faces) is
 /// meshed into.
 #[derive(Debug)]
@@ -574,6 +699,8 @@ pub struct FaceMesher {
     /// [`FaceMesher::set_tag`]).
     tags: Vec<u32>,
     tag: u32,
+    limits: FaceLimits,
+    last: FaceReport,
 }
 
 impl Default for FaceMesher {
@@ -590,7 +717,48 @@ impl FaceMesher {
             triangles: Vec::new(),
             tags: Vec::new(),
             tag: 0,
+            limits: FaceLimits::new(),
+            last: FaceReport::default(),
         }
+    }
+
+    /// Bound what each face added from now on may cost (see
+    /// [`FaceLimits`]).
+    pub fn set_face_limits(&mut self, limits: FaceLimits) {
+        self.limits = limits;
+    }
+
+    /// The limits in force.
+    pub fn face_limits(&self) -> FaceLimits {
+        self.limits
+    }
+
+    /// What the last `add_planar_face` / `add_surface_face` /
+    /// `add_parameter_face` call came to: the triangles it added, and
+    /// whether the face was refined to the surface's steps or stopped by
+    /// [`FaceLimits::max_triangles`]. A caller metering its work reads
+    /// this after each face; one that will not keep a face cut short
+    /// drops it with [`FaceMesher::truncate`].
+    pub fn last_face(&self) -> FaceReport {
+        self.last
+    }
+
+    /// Run one face's mesher and keep its report.
+    fn metered(
+        &mut self,
+        face: impl FnOnce(&mut VertexPool, &mut Vec<[u32; 3]>) -> Result<(), GeometryError>,
+    ) -> Result<(), GeometryError> {
+        self.sync_tags();
+        let before = self.triangles.len();
+        self.pool.face_triangles = self.limits.max_triangles;
+        self.pool.face_cut_short = false;
+        let r = face(&mut self.pool, &mut self.triangles);
+        self.sync_tags();
+        self.last = FaceReport {
+            triangles: self.triangles.len().saturating_sub(before),
+            within_steps: r.is_ok() && !self.pool.face_cut_short,
+        };
+        r
     }
 
     /// Set the tag every triangle added from now on carries (e.g. a
@@ -682,6 +850,7 @@ impl FaceMesher {
         outer: &[u32],
         holes: &[Vec<u32>],
     ) -> Result<(), GeometryError> {
+        self.last = FaceReport::default();
         self.check_ids(outer)?;
         for h in holes {
             self.check_ids(h)?;
@@ -700,10 +869,14 @@ impl FaceMesher {
             .map(|h| dedup_ring(ring(h)))
             .filter(|h| h.len() >= 3)
             .collect();
-        self.sync_tags();
-        let r = triangulate_face_3d(&outer, &holes, &mut self.triangles);
-        self.sync_tags();
-        r
+        // A loop with no net area has no plane: one collapsed onto a
+        // line (out along it and back) would otherwise pass for convex
+        // and come out as a fan of triangles without area.
+        let points: Vec<[f64; 3]> = outer.iter().map(|&(_, p)| p).collect();
+        if no_net_area(newell_normal(&points), loop_perimeter(&outer)) {
+            return Err(GeometryError::BadCoordinates);
+        }
+        self.metered(|_, triangles| triangulate_face_3d(&outer, &holes, triangles))
     }
 
     /// Mesh the region of `surface` bounded by `loops` (vertex ids;
@@ -721,13 +894,49 @@ impl FaceMesher {
     /// or unevenly the loops are sampled does not change what the mesh
     /// approximates: its area stays within the steps' chord error of
     /// the region's, for a boundary of a hundred thousand points as for
-    /// one of fifty. One face is refined to at most 200 000 triangles (a
-    /// boundary with more points still gets its triangles).
+    /// one of fifty. (One exception, bounded: where a part of the face
+    /// is thinner than about a third of the sagitta of the edges along
+    /// it — a band between a finely sampled side and a single long edge
+    /// — triangles lean off the surface until their long edge has been
+    /// cut short enough: by up to 18°, 5 % more area on such a triangle,
+    /// about 1 % on such a band at the default steps. It goes with the
+    /// chord error: see [`Surface::with_chordal_tolerance`].)
     ///
-    /// The loops must bound a region of the surface. A loop that crosses
-    /// itself, a hole outside the outer loop, loops whose orientations
-    /// leave no region either way round are
-    /// [`GeometryError::BadCoordinates`] and add no triangle.
+    /// Refinement stops at [`FaceLimits::max_triangles`] (200 000 unless
+    /// set otherwise; a boundary with more points still gets its
+    /// triangles). A face stopped there is meshed, and closed along its
+    /// boundary, but not to the surface's steps: [`FaceMesher::last_face`]
+    /// says so. A loop edge many steps long needs about four triangles
+    /// for each step of its length.
+    ///
+    /// The loops must bound a region of the surface, and anything else
+    /// is [`GeometryError::BadCoordinates`] and adds no triangle, at the
+    /// cost of a valid face:
+    ///
+    /// * a loop that crosses itself;
+    /// * a hole outside the outer loop or across it. The test is the
+    ///   plane faces', on areas, in the surface's parameters: the
+    ///   triangles of each piece the seams cut the face into must add up
+    ///   to its outer boundary's area minus its holes', and the pieces
+    ///   filled together to the sum of the pieces — which fails when a
+    ///   hole sticks out of the outer loop across a seam and comes back
+    ///   as a region of its own around it;
+    /// * loops that claim a part of the surface twice, or none. Which
+    ///   side of a loop the face is on is told by the way it is wound,
+    ///   and on a closed surface by nothing else, so a loop wound
+    ///   against the others is not turned round: a second loop wound as
+    ///   the outer one inside it is refused, as are two parallels of a
+    ///   sphere wound alike (the smaller cap twice). When all the loops
+    ///   are wound the wrong way round (a file with the wrong
+    ///   `same_sense`) the face is meshed the other way round;
+    /// * more than a band's two rims on a cylinder or an extrusion
+    ///   (a surface straight along `v`, with no end of its own there).
+    ///   The lowest and the highest ring of a face on it are its rims:
+    ///   two rings bound the band between them whichever way each is
+    ///   wound — as a plane face's hole is a hole either way — and rings
+    ///   in pairs wound against each other a band a pair. A ring in
+    ///   between wound like its neighbour would stack a band on a band
+    ///   and is refused.
     pub fn add_surface_face(
         &mut self,
         surface: &Surface,
@@ -735,6 +944,7 @@ impl FaceMesher {
         loops: &[Vec<u32>],
         same_sense: bool,
     ) -> Result<(), GeometryError> {
+        self.last = FaceReport::default();
         if loops.is_empty() {
             return Err(GeometryError::BadCoordinates);
         }
@@ -752,18 +962,17 @@ impl FaceMesher {
                     .collect(),
             );
         }
-        self.sync_tags();
-        let r = trim::tessellate_curved_face(
-            &surface.inner,
-            surface.steps,
-            surface_key,
-            &lv,
-            same_sense,
-            &mut self.pool,
-            &mut self.triangles,
-        );
-        self.sync_tags();
-        r
+        self.metered(|pool, triangles| {
+            trim::tessellate_curved_face(
+                &surface.inner,
+                surface.steps,
+                surface_key,
+                &lv,
+                same_sense,
+                pool,
+                triangles,
+            )
+        })
     }
 
     /// Mesh the region of `surface` bounded by loops given directly in
@@ -775,18 +984,17 @@ impl FaceMesher {
         surface_key: u64,
         loops: &[Vec<[f64; 2]>],
     ) -> Result<(), GeometryError> {
-        self.sync_tags();
-        let r = trim::tessellate_parameter_face(
-            &surface.inner,
-            surface.steps,
-            surface_key,
-            loops,
-            false,
-            &mut self.pool,
-            &mut self.triangles,
-        );
-        self.sync_tags();
-        r
+        self.metered(|pool, triangles| {
+            trim::tessellate_parameter_face(
+                &surface.inner,
+                surface.steps,
+                surface_key,
+                loops,
+                false,
+                pool,
+                triangles,
+            )
+        })
     }
 
     /// Reverse the winding of every triangle from index `start` on.

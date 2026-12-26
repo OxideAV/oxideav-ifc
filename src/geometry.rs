@@ -672,9 +672,10 @@ fn materialise_regions(base: &TriMesh, regions: &[ConvexRegion]) -> Result<TriMe
 //   d ≥ 0 (positive side).
 // * IfcPolygonalBoundedHalfSpace additionally intersects with the
 //   infinite prism of a closed 2-D boundary polygon swept along ±Z of
-//   its own Position placement. A non-convex polygon is ear-clipped
-//   into triangles; each triangle prism ∩ half-space is one convex
-//   piece and the whole tool is their union.
+//   its own Position placement. A non-convex polygon is cut into
+//   triangles (it must bound a region, as a face's loop must); each
+//   triangle prism ∩ half-space is one convex piece and the whole tool
+//   is their union.
 // * IfcBoxedHalfSpace intersects with its Enclosure IfcBoundingBox
 //   (axis-aligned in the solid's coordinate space).
 //
@@ -768,21 +769,34 @@ fn half_space_parts(
             }
             make_ccw(&mut ring);
             // Triangulate the (possibly concave) boundary polygon; each
-            // triangle becomes one convex prism piece. Ear clipping for
-            // rings it handles quickly, the general triangulator beyond.
-            let tris = if ring.len() <= EAR_CLIP_MAX_POINTS {
-                ear_clip(
-                    ring.iter()
-                        .enumerate()
-                        .map(|(i, &p)| (i as u32, p))
-                        .collect(),
-                )?
-            } else {
-                triangulate_profile(&ProfileArea {
-                    outer: ring.clone(),
-                    holes: Vec::new(),
-                })?
+            // triangle becomes one convex prism piece. The polygon must
+            // bound a region, by the rule (and at the cost) of a face:
+            // one that crosses itself is `BadProfile`, at any size.
+            let area = ProfileArea {
+                outer: ring.clone(),
+                holes: Vec::new(),
             };
+            let validated = triangulate_profile(&area)?;
+            // Which triangles a valid polygon is cut into matters to the
+            // Boolean that follows: it unites the prism pieces one by
+            // one, and does so most reliably in the order ear clipping
+            // gives them (each triangle cut off the rest along one
+            // diagonal). Small rings therefore keep that decomposition —
+            // when it covers the polygon, as it does unless the ring
+            // touches itself.
+            let clipped = (ring.len() <= EAR_CLIP_MAX_POINTS)
+                .then(|| {
+                    ear_clip(
+                        ring.iter()
+                            .enumerate()
+                            .map(|(i, &p)| (i as u32, p))
+                            .collect(),
+                    )
+                    .ok()
+                })
+                .flatten()
+                .filter(|tris| RegionArea::of(&area).is_covered_by(&ring, tris));
+            let tris = clipped.unwrap_or(validated);
             let mut regions = Vec::with_capacity(tris.len());
             for [a, b, c] in tris {
                 let tri = [ring[a as usize], ring[b as usize], ring[c as usize]];
@@ -2373,6 +2387,12 @@ struct VertexPool {
     /// Welding of surface-evaluated points by `(surface instance,
     /// quantised parameters)`.
     param_weld: std::collections::HashMap<(u64, i64, i64), u32>,
+    /// Most triangles refinement may bring one curved face to.
+    face_triangles: usize,
+    /// Set by the curved-face mesher when the face it last meshed was
+    /// left with edges longer than the surface's steps (the allowance
+    /// above ran out).
+    face_cut_short: bool,
 }
 
 impl VertexPool {
@@ -2384,6 +2404,8 @@ impl VertexPool {
             chord_points: std::collections::HashMap::new(),
             chord_weld: std::collections::HashMap::new(),
             param_weld: std::collections::HashMap::new(),
+            face_triangles: trim::DEFAULT_FACE_TRIANGLES,
+            face_cut_short: false,
         }
     }
 
@@ -6562,7 +6584,8 @@ fn cross2(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
 }
 
 /// Largest ring [`ear_clip`] is used for (its cost grows with the square
-/// of the point count, and with the cube on a malformed ring).
+/// of the point count on a ring that bounds a region; rings that do not
+/// never reach it).
 const EAR_CLIP_MAX_POINTS: usize = 1024;
 
 /// Triangulate a [`ProfileArea`] cap — an outer polygon with holes.
@@ -6685,21 +6708,6 @@ impl RegionArea {
     }
 }
 
-/// The sweep-line triangulation alone (see [`triangulate_profile`]).
-fn sweep_profile(area: &ProfileArea) -> Result<Vec<[u32; 3]>, GeometryError> {
-    let mut pts: Vec<[f64; 2]> = Vec::with_capacity(area.point_count());
-    let mut rings: Vec<Vec<u32>> = Vec::with_capacity(area.holes.len() + 1);
-    for ring in area.rings() {
-        let start = pts.len() as u32;
-        pts.extend_from_slice(ring);
-        rings.push((start..pts.len() as u32).collect());
-    }
-    match sweep::triangulate(&pts, &rings) {
-        Ok(t) if RegionArea::of(area).is_covered_by(&pts, &t) => Ok(t),
-        _ => Err(GeometryError::BadProfile),
-    }
-}
-
 /// Ear-clip a (weakly) simple counter-clockwise polygon into triangles
 /// over the vertices' original indices. Bridge splices duplicate
 /// vertices, so containment tests skip points coincident with the ear's
@@ -6796,6 +6804,21 @@ fn any_point_inside(
         }
     }
     false
+}
+
+/// The sweep-line triangulation alone (see [`triangulate_profile`]).
+fn sweep_profile(area: &ProfileArea) -> Result<Vec<[u32; 3]>, GeometryError> {
+    let mut pts: Vec<[f64; 2]> = Vec::with_capacity(area.point_count());
+    let mut rings: Vec<Vec<u32>> = Vec::with_capacity(area.holes.len() + 1);
+    for ring in area.rings() {
+        let start = pts.len() as u32;
+        pts.extend_from_slice(ring);
+        rings.push((start..pts.len() as u32).collect());
+    }
+    match sweep::triangulate(&pts, &rings) {
+        Ok(t) if RegionArea::of(area).is_covered_by(&pts, &t) => Ok(t),
+        _ => Err(GeometryError::BadProfile),
+    }
 }
 
 /// Drop a duplicated closing vertex from a profile ring (an `IfcPolyline`
@@ -11129,6 +11152,186 @@ mod tests {
             "{}",
             m.signed_volume()
         );
+    }
+
+    /// A slab cut by a polygonal-bounded half-space whose boundary is
+    /// the given ring (flag .F. above the plane z = 1).
+    fn slab_minus_polygonal_halfspace(ring: &[[f64; 2]]) -> Result<TriMesh, GeometryError> {
+        let mut text = String::from(
+            "#1=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,4.,4.);\n\
+             #2=IFCDIRECTION((0.,0.,1.));\n\
+             #3=IFCEXTRUDEDAREASOLID(#1,$,#2,2.);\n\
+             #4=IFCCARTESIANPOINT((0.,0.,1.));\n\
+             #5=IFCAXIS2PLACEMENT3D(#4,$,$);\n\
+             #6=IFCPLANE(#5);\n\
+             #10=IFCCARTESIANPOINT((0.,0.,0.));\n\
+             #11=IFCAXIS2PLACEMENT3D(#10,$,$);\n",
+        );
+        let first = 100;
+        let mut refs: Vec<String> = Vec::with_capacity(ring.len() + 1);
+        for (i, p) in ring.iter().enumerate() {
+            text += &format!(
+                "#{}=IFCCARTESIANPOINT(({:?},{:?}));\n",
+                first + i,
+                p[0],
+                p[1]
+            );
+            refs.push(format!("#{}", first + i));
+        }
+        refs.push(format!("#{first}"));
+        text += &format!(
+            "#20=IFCPOLYLINE(({}));\n\
+             #21=IFCPOLYGONALBOUNDEDHALFSPACE(#6,.F.,#11,#20);\n\
+             #22=IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,#3,#21);",
+            refs.join(",")
+        );
+        tessellate_item(&parse(&text), 22)
+    }
+
+    /// The file of a slab and a polygonal-bounded half-space over
+    /// `ring`, and the half-space's prism pieces.
+    fn polygonal_halfspace_pieces(ring: &[[f64; 2]]) -> Result<usize, GeometryError> {
+        let mut text = String::from(
+            "#4=IFCCARTESIANPOINT((0.,0.,1.));\n\
+             #5=IFCAXIS2PLACEMENT3D(#4,$,$);\n\
+             #6=IFCPLANE(#5);\n\
+             #10=IFCCARTESIANPOINT((0.,0.,0.));\n\
+             #11=IFCAXIS2PLACEMENT3D(#10,$,$);\n",
+        );
+        let first = 100;
+        let mut refs: Vec<String> = Vec::with_capacity(ring.len() + 1);
+        for (i, p) in ring.iter().enumerate() {
+            text += &format!(
+                "#{}=IFCCARTESIANPOINT(({:?},{:?}));\n",
+                first + i,
+                p[0],
+                p[1]
+            );
+            refs.push(format!("#{}", first + i));
+        }
+        refs.push(format!("#{first}"));
+        text += &format!(
+            "#20=IFCPOLYLINE(({}));\n\
+             #21=IFCPOLYGONALBOUNDEDHALFSPACE(#6,.F.,#11,#20);",
+            refs.join(",")
+        );
+        let (_, regions) = half_space_parts(&parse(&text), 21)?.expect("a half-space");
+        // Every piece is a triangle's prism: three walls.
+        assert!(regions.iter().all(|r| r.len() == 3));
+        Ok(regions.len())
+    }
+
+    /// The boundary polygon of a polygonal-bounded half-space must
+    /// bound a region, like a face's loop, on either side of the 1 024
+    /// points up to which it is ear clipped: a valid one is cut into
+    /// `n − 2` prisms, one that crosses itself is refused — it used to
+    /// be clipped as far as the clipping got, at a cost growing with the
+    /// cube of its size.
+    #[test]
+    fn polygonal_bounded_halfspace_boundary_must_bound_a_region() {
+        let tau = core::f64::consts::TAU;
+        // A gear: concave at every other point.
+        let gear = |n: usize| -> Vec<[f64; 2]> {
+            (0..n)
+                .map(|i| {
+                    let a = tau * i as f64 / n as f64;
+                    let r = if i % 2 == 0 { 1.5 } else { 1.0 };
+                    [r * a.cos(), r * a.sin()]
+                })
+                .collect()
+        };
+        for n in [4usize, 8, 200, 1024, 1026, 1500, 6000] {
+            assert_eq!(
+                polygonal_halfspace_pieces(&gear(n)),
+                Ok(n - 2),
+                "{n} points"
+            );
+        }
+        // A figure of eight; a loop going around twice; a scribble.
+        let eight = [[-1.0, -1.0], [1.0, 1.0], [1.0, -1.0], [-1.0, 1.5]];
+        assert_eq!(
+            polygonal_halfspace_pieces(&eight),
+            Err(GeometryError::BadProfile)
+        );
+        let twice = |n: usize| -> Vec<[f64; 2]> {
+            (0..n)
+                .map(|i| {
+                    let a = 2.0 * tau * i as f64 / n as f64;
+                    let r = 1.0 + 0.5 * i as f64 / n as f64;
+                    [r * a.cos(), r * a.sin()]
+                })
+                .collect()
+        };
+        let scribble = |n: usize| -> Vec<[f64; 2]> {
+            let mut state = 11u64;
+            let mut next = move || {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (state >> 11) as f64 / (1u64 << 53) as f64
+            };
+            (0..n).map(|_| [next() * 3.0, next() * 3.0]).collect()
+        };
+        for n in [40usize, 200, 1024, 1026, 1500] {
+            for (name, ring) in [("twice around", twice(n)), ("a scribble", scribble(n))] {
+                assert_eq!(
+                    polygonal_halfspace_pieces(&ring),
+                    Err(GeometryError::BadProfile),
+                    "{n} points, {name}"
+                );
+            }
+        }
+        // Refusing is near-linear below the ear clipper's limit too: four
+        // times the points took 64 times as long.
+        let refuse = |n: usize| -> f64 {
+            let ring = scribble(n);
+            (0..5)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    assert!(polygonal_halfspace_pieces(&ring).is_err());
+                    start.elapsed().as_secs_f64()
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        let (small, large) = (refuse(256), refuse(1024));
+        assert!(
+            large <= 16.0 * small + 0.01,
+            "{small:.5} s at 256 points, {large:.5} s at 1 024"
+        );
+    }
+
+    /// The cut itself, on boundaries small enough for the Boolean that
+    /// unites the prism pieces: the decomposition is the one it has
+    /// always been given.
+    #[test]
+    fn polygonal_bounded_halfspace_cut_is_closed_for_small_boundaries() {
+        let tau = core::f64::consts::TAU;
+        let gear: Vec<[f64; 2]> = (0..8)
+            .map(|i| {
+                let a = tau * i as f64 / 8.0;
+                let r = if i % 2 == 0 { 1.5 } else { 1.2 };
+                [r * a.cos(), r * a.sin()]
+            })
+            .collect();
+        // Half a disc of 28 chords, closed below.
+        let mut arc: Vec<[f64; 2]> = (0..29)
+            .map(|i| {
+                let a = 0.5 * tau * i as f64 / 28.0;
+                [1.5 * a.cos(), 1.5 * a.sin() - 0.5]
+            })
+            .collect();
+        arc.push([0.0, -1.5]);
+        for (name, ring) in [("a gear", gear), ("an arc", arc)] {
+            let m =
+                slab_minus_polygonal_halfspace(&ring).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            assert_closed(&m);
+            let want = 32.0 - 0.5 * signed_area_2x(&ring).abs();
+            assert!(
+                (m.signed_volume() - want).abs() < 1e-9,
+                "{name}: volume {} vs {want}",
+                m.signed_volume()
+            );
+        }
     }
 
     #[test]
