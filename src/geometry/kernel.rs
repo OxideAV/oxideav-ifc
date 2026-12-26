@@ -18,7 +18,7 @@
 //!   10303-42 (`conical_surface`: `C + (R + v·tan α)(cos u·x + sin u·y)
 //!   + v·z`, …).
 //! * [`FaceMesher`] — the shared vertex pool + triangle list a shell is
-//!   meshed into: planar faces (hole-aware ear clipping), trimmed curved
+//!   meshed into: planar faces (polygons with holes), trimmed curved
 //!   faces (boundary loops inverted into parameter space, clipped to the
 //!   fundamental domain, triangulated and refined — see the `trim`
 //!   module), and faces bounded by parameter-space loops. Faces that
@@ -26,6 +26,12 @@
 //!   reuses the run from both sides) come out watertight; the final
 //!   [`FaceMesher::finish`] splits the T-junctions refinement left on
 //!   shared boundary chords.
+//!
+//! A face costs `O(n log n)` in its boundary points `n` whether it is
+//! meshed or refused, on every path. What is refused: a loop that
+//! crosses itself, a hole that is not inside the outer loop, holes that
+//! overlap — see [`FaceMesher::add_planar_face`] and
+//! [`FaceMesher::add_surface_face`].
 //!
 //! Nothing here reads a [`StepFile`](crate::StepFile); every input is a
 //! number, a [`Transform`] frame or a vertex id from the mesher.
@@ -658,6 +664,19 @@ impl FaceMesher {
     /// (`outer` counter-clockwise about the face normal; holes either
     /// way). Slightly non-planar loops are projected on their Newell
     /// plane.
+    ///
+    /// The loops must bound a region: each simple (it may touch itself
+    /// or another loop at a vertex or along an edge, not cross), every
+    /// hole inside the outer loop, no two holes overlapping. Anything
+    /// else is an error and adds no triangle — [`GeometryError::BadProfile`],
+    /// or [`GeometryError::BadCoordinates`] for an outer loop without
+    /// net area (collapsed onto a line, or a figure of eight whose lobes
+    /// cancel). The test is on areas: the triangles must add up to the
+    /// largest loop's area minus the others', within a billionth. So the
+    /// loop enclosing the others is the outer one wherever it stands in
+    /// the argument list (a file that flags the wrong bound as outer
+    /// describes the same region), and a crossing smaller than that
+    /// tolerance goes unnoticed.
     pub fn add_planar_face(
         &mut self,
         outer: &[u32],
@@ -694,6 +713,21 @@ impl FaceMesher {
     /// surface normal `∂S/∂u × ∂S/∂v`. `surface_key` identifies the
     /// surface: faces on one surface with equal keys weld their interior
     /// grid vertices.
+    ///
+    /// Mesh edges span at most the surface's [`Surface::param_steps`];
+    /// a boundary edge longer than that is subdivided, its new vertices
+    /// on the surface and shared with the face on the chord's other side
+    /// (whose triangles [`FaceMesher::finish`] splits there). How finely
+    /// or unevenly the loops are sampled does not change what the mesh
+    /// approximates: its area stays within the steps' chord error of
+    /// the region's, for a boundary of a hundred thousand points as for
+    /// one of fifty. One face is refined to at most 200 000 triangles (a
+    /// boundary with more points still gets its triangles).
+    ///
+    /// The loops must bound a region of the surface. A loop that crosses
+    /// itself, a hole outside the outer loop, loops whose orientations
+    /// leave no region either way round are
+    /// [`GeometryError::BadCoordinates`] and add no triangle.
     pub fn add_surface_face(
         &mut self,
         surface: &Surface,
@@ -831,9 +865,14 @@ fn dedup_ring(mut ring: Vec<(u32, [f64; 3])>) -> Vec<(u32, [f64; 3])> {
 /// vertices. A simple ring of `n` vertices with `h` simple holes yields
 /// `n − 2 + 2·h` triangles covering exactly the region. Rings that touch
 /// (a hole meeting the outer ring at a vertex or along an edge, a ring
-/// passing twice through one point) are triangulated; a ring that
-/// crosses itself is triangulated on a best-effort basis up to 1024
-/// points and is an error beyond.
+/// passing twice through one point) are triangulated.
+///
+/// Rings that bound no region are [`GeometryError::BadProfile`], at the
+/// same cost: a ring that crosses itself (also by going twice around),
+/// a hole outside the outer ring or across it, two holes that overlap.
+/// The triangles must add up to the largest ring's area minus the
+/// others' (within a billionth), which makes the largest ring the outer
+/// one wherever it is listed.
 pub fn triangulate_polygon(
     outer: &[[f64; 2]],
     holes: &[Vec<[f64; 2]>],
