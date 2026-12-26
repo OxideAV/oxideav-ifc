@@ -2,7 +2,9 @@
 //! bound no region (which must be refused, and at no more than the cost
 //! of a valid face), and curved faces whose boundary is sampled much
 //! more finely — or much less evenly — than the surface is meshed
-//! (whose area must stay the region's).
+//! (whose area must stay the region's); what a face costs per triangle
+//! and how a caller bounds it; and how area and volume follow the
+//! chordal tolerance.
 //!
 //! All geometry is generated. Costs are checked by comparing two sizes
 //! of one input (a quadratic method grows 64-fold where a near-linear
@@ -12,7 +14,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use oxideav_ifc::kernel::{FaceMesher, Surface, triangulate_polygon};
+use oxideav_ifc::kernel::{FaceLimits, FaceMesher, Surface, triangulate_polygon};
 use oxideav_ifc::{GeometryError, Transform, TriMesh};
 
 const TAU: f64 = core::f64::consts::TAU;
@@ -885,4 +887,703 @@ fn curved_loops_that_bound_no_region_are_refused() {
         assert_eq!(r, Err(GeometryError::BadCoordinates), "{name}");
         assert_eq!(count, 0, "{name}: triangles left behind");
     }
+}
+
+/// A ring of `n` points about `centre` in a parameter plane, clockwise
+/// when `clockwise` (as a hole runs).
+fn ring_about(centre: [f64; 2], radius: f64, n: usize, clockwise: bool) -> Vec<[f64; 2]> {
+    let mut ring: Vec<[f64; 2]> = (0..n)
+        .map(|i| {
+            let a = TAU * i as f64 / n as f64;
+            [centre[0] + radius * a.cos(), centre[1] + radius * a.sin()]
+        })
+        .collect();
+    if clockwise {
+        ring.reverse();
+    }
+    ring
+}
+
+/// A star of `n` points about `centre`, alternating between `radius`
+/// and 0.4 of it.
+fn star_about(centre: [f64; 2], radius: f64, n: usize, clockwise: bool) -> Vec<[f64; 2]> {
+    let mut ring: Vec<[f64; 2]> = (0..n)
+        .map(|i| {
+            let a = TAU * i as f64 / n as f64;
+            let r = if i % 2 == 0 { radius } else { 0.4 * radius };
+            [centre[0] + r * a.cos(), centre[1] + r * a.sin()]
+        })
+        .collect();
+    if clockwise {
+        ring.reverse();
+    }
+    ring
+}
+
+/// Mesh loops given in the parameters of `surface` as one face.
+fn parameter_loops_face(surface: &Surface, loops: &[Vec<[f64; 2]>]) -> FaceMesher {
+    let mut m = FaceMesher::new();
+    let ids: Vec<Vec<u32>> = loops
+        .iter()
+        .map(|l| {
+            l.iter()
+                .map(|&p| m.add_vertex(surface.point_at(p)))
+                .collect()
+        })
+        .collect();
+    let _ = m.add_surface_face(surface, 1, &ids, true);
+    m
+}
+
+/// A hole that crosses the outer loop is no hole of it. One that stuck
+/// out past the side of the outer loop the seam is put on was cut by the
+/// seam and came back as a region of its own — the whole surface but the
+/// hole — with the outer loop meshed on top: 1 024 boundary points gave
+/// 95 000 triangles on a sphere and 184 000 on a torus (0.13 s and
+/// 0.39 s), with the area of nearly the whole surface.
+#[test]
+fn a_hole_across_the_outer_loop_of_a_curved_face_is_refused() {
+    let surfaces = [
+        (
+            "cylinder",
+            cylinder().with_param_steps(Some(TAU / 48.0), None),
+        ),
+        ("sphere", Surface::sphere(Transform::IDENTITY, R).unwrap()),
+        (
+            "torus",
+            Surface::torus(Transform::IDENTITY, R, 30.0).unwrap(),
+        ),
+    ];
+    type Shape = fn([f64; 2], f64, usize, bool) -> Vec<[f64; 2]>;
+    let shapes: [(&str, Shape); 2] = [("circle", ring_about), ("star", star_about)];
+    for (name, surface) in &surfaces {
+        // Parameters per unit of the loops' plane: `v` is a length on
+        // the cylinder, an angle elsewhere.
+        let scale = if *name == "cylinder" {
+            [0.01, 1.0]
+        } else {
+            [0.01, 0.01]
+        };
+        let place = |ring: Vec<[f64; 2]>| -> Vec<[f64; 2]> {
+            ring.iter()
+                .map(|p| [p[0] * scale[0], p[1] * scale[1]])
+                .collect()
+        };
+        for n in [16usize, 512, 4096] {
+            let mut valid = f64::INFINITY;
+            let mut worst = 0.0f64;
+            for (outer_name, outer_shape) in shapes {
+                for (hole_name, hole_shape) in shapes {
+                    let outer = place(outer_shape([120.0, 0.0], 60.0, n, false));
+                    // A hole well inside is cut out.
+                    let inside = place(hole_shape([120.0, 0.0], 12.0, n, true));
+                    let loops = [outer.clone(), inside];
+                    let m = parameter_loops_face(surface, &loops);
+                    assert!(
+                        m.triangle_count() > 0,
+                        "{name}, {n}-point {outer_name} with a {hole_name} hole inside"
+                    );
+                    valid = valid.min(best_time(3, || {
+                        parameter_loops_face(surface, &loops);
+                    }));
+                    // Holes across the outer loop: on the side the seam
+                    // goes, on the far side, above, and larger than it.
+                    for (dx, dy, radius) in [
+                        (-40.0, 0.0, 60.0),
+                        (-40.0, 30.0, 60.0),
+                        (-60.0, 0.0, 30.0),
+                        (60.0, 0.0, 30.0),
+                        (0.0, 50.0, 30.0),
+                        (-80.0, 0.0, 60.0),
+                    ] {
+                        let hole = place(hole_shape([120.0 + dx, dy], radius, n, true));
+                        let loops = [outer.clone(), hole];
+                        let mut m = FaceMesher::new();
+                        let ids: Vec<Vec<u32>> = loops
+                            .iter()
+                            .map(|l| {
+                                l.iter()
+                                    .map(|&p| m.add_vertex(surface.point_at(p)))
+                                    .collect()
+                            })
+                            .collect();
+                        let case = format!(
+                            "{name}, {n}-point {outer_name} with a {hole_name} hole of radius \
+                             {radius} at ({dx}, {dy})"
+                        );
+                        assert_eq!(
+                            m.add_surface_face(surface, 1, &ids, true),
+                            Err(GeometryError::BadCoordinates),
+                            "{case}"
+                        );
+                        assert_eq!(m.triangle_count(), 0, "{case}");
+                        assert_eq!(m.last_face().triangles(), 0, "{case}");
+                        worst = worst.max(best_time(3, || {
+                            let _ = m.add_surface_face(surface, 1, &ids, true);
+                        }));
+                    }
+                }
+            }
+            // Refusing costs what meshing the cheapest valid face of
+            // these does, within a factor (it was 100 times that).
+            assert!(
+                worst <= 24.0 * valid + 0.002,
+                "{name}, {n} points: meshing {valid:.5} s, refusing {worst:.5} s"
+            );
+        }
+    }
+}
+
+/// A plane loop that runs out along a line and back bounds nothing. It
+/// passed for convex (no corner turns right) and came out as `n − 2`
+/// triangles without area.
+#[test]
+fn a_plane_loop_collapsed_onto_a_line_is_refused() {
+    for n in [3usize, 4, 10, 100, 2000] {
+        // Out along x at whole steps, back at half steps.
+        let out = n.div_ceil(2);
+        let mut line: Vec<f64> = (0..out).map(|i| i as f64).collect();
+        line.extend((0..n - out).rev().map(|i| i as f64 + 0.5));
+        for tilt in [[1.0, 0.0, 0.0], [0.3, 0.7, 0.11], [-2.0, 0.0, 5.0]] {
+            let mut m = FaceMesher::new();
+            let ids: Vec<u32> = line
+                .iter()
+                .map(|&x| m.add_vertex([7.0 + x * tilt[0], -3.0 + x * tilt[1], 2.0 + x * tilt[2]]))
+                .collect();
+            assert_eq!(
+                m.add_planar_face(&ids, &[]),
+                Err(GeometryError::BadCoordinates),
+                "{n} points along {tilt:?}"
+            );
+            assert_eq!(m.triangle_count(), 0, "{n} points along {tilt:?}");
+        }
+        if n >= 3 {
+            let flat: Vec<[f64; 2]> = line.iter().map(|&x| [x, 0.0]).collect();
+            assert_eq!(
+                triangulate_polygon(&flat, &[]).err(),
+                Some(GeometryError::BadProfile),
+                "{n} points"
+            );
+        }
+    }
+    // With a hole it was refused already; a sliver that does have area
+    // is still a face.
+    let mut m = FaceMesher::new();
+    let ids: Vec<u32> = [[0.0, 0.0], [10.0, 0.0], [5.0, 1e-3]]
+        .iter()
+        .map(|p| m.add_vertex([p[0], p[1], 0.0]))
+        .collect();
+    assert_eq!(m.add_planar_face(&ids, &[]), Ok(()));
+    assert_eq!(m.triangle_count(), 1);
+}
+
+/// Rings around a cylinder as one face's loops. Each ring that winds
+/// around the axis has the face on one side by the way it is wound. Two
+/// rings bound the band between them — whichever way either is wound,
+/// as a plane face's hole is a hole either way; rings in pairs wound
+/// against each other bound a band a pair. More rings than that wound
+/// alike would bound bands lying on top of each other: they used to be
+/// meshed so, a ring's band once for every ring below it.
+#[test]
+fn rings_wound_alike_do_not_stack_bands() {
+    let surface = Surface::cylinder(Transform::IDENTITY, 1.0).unwrap();
+    let band = TAU * 2.0;
+    // Two rims, each wound either way: the same band, on the rims' own
+    // vertices — closed against the two caps.
+    for (low_reversed, high_reversed) in
+        [(false, true), (false, false), (true, true), (true, false)]
+    {
+        let mut m = FaceMesher::new();
+        let low = circle(&mut m, 40, 1.0, 0.0);
+        let high = circle(&mut m, 24, 1.0, 2.0);
+        m.add_planar_face(&high, &[]).unwrap();
+        m.add_planar_face(&reversed(&low), &[]).unwrap();
+        let caps = m.triangle_count();
+        let flip = |ring: &[u32], yes: bool| if yes { reversed(ring) } else { ring.to_vec() };
+        let loops = [flip(&low, low_reversed), flip(&high, high_reversed)];
+        let case = format!("rims reversed: {low_reversed}, {high_reversed}");
+        m.add_surface_face(&surface, 1, &loops, true)
+            .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        let pos = m.positions();
+        let area: f64 = m.triangles()[caps..]
+            .iter()
+            .map(|t| triangle_area(t.map(|i| pos[i as usize])))
+            .sum();
+        assert!((0.995..=1.0001).contains(&(area / band)), "{case}: {area}");
+        // Wound as given or the other way round as a whole; either way
+        // the lateral face meets the caps edge to edge.
+        if m.signed_volume_from(caps) < 0.0 {
+            m.reverse_from(caps);
+        }
+        let mesh = m.finish();
+        assert_eq!(open_edges(&mesh), 0, "{case}");
+        let ratio = mesh.signed_volume() / (PI * 2.0);
+        assert!((0.995..=1.0001).contains(&ratio), "{case}: volume {ratio}");
+    }
+    let rings = |count: usize, alternate: bool| -> (Result<(), GeometryError>, usize, f64) {
+        let mut m = FaceMesher::new();
+        let loops: Vec<Vec<u32>> = (0..count)
+            .map(|i| {
+                let ring = circle(&mut m, 16, 1.0, 2.0 * i as f64);
+                if alternate && i % 2 == 1 {
+                    reversed(&ring)
+                } else {
+                    ring
+                }
+            })
+            .collect();
+        let r = m.add_surface_face(&surface, 1, &loops, true);
+        (r, m.triangle_count(), mesher_area(&m))
+    };
+    for count in [3usize, 4, 5, 50, 2000] {
+        let (r, triangles, _) = rings(count, false);
+        assert_eq!(
+            r,
+            Err(GeometryError::BadCoordinates),
+            "{count} rings wound alike"
+        );
+        assert_eq!(triangles, 0, "{count} rings wound alike");
+    }
+    for count in [4usize, 50] {
+        let (r, _, area) = rings(count, true);
+        assert_eq!(r, Ok(()), "{count} rings in pairs");
+        let want = band * (count / 2) as f64;
+        assert!(
+            (0.99..=1.0001).contains(&(area / want)),
+            "{count} rings in pairs: {area}"
+        );
+    }
+    // An odd ring out leaves a band open at one end.
+    for count in [3usize, 5] {
+        let (r, triangles, _) = rings(count, true);
+        assert_eq!(
+            r,
+            Err(GeometryError::BadCoordinates),
+            "{count} rings in turn"
+        );
+        assert_eq!(triangles, 0);
+    }
+    // On a sphere a ring bounds a cap on the side it is wound for, so
+    // two parallels wound alike claim the smaller cap twice.
+    let sphere = Surface::sphere(Transform::IDENTITY, 1.0).unwrap();
+    let parallels = |second_reversed: bool| -> Result<(), GeometryError> {
+        let mut m = FaceMesher::new();
+        let low = circle(&mut m, 32, (1.0f64 - 0.09).sqrt(), -0.3);
+        let high = circle(&mut m, 32, (1.0f64 - 0.25).sqrt(), 0.5);
+        let high = if second_reversed {
+            reversed(&high)
+        } else {
+            high
+        };
+        m.add_surface_face(&sphere, 1, &[low, high], true)
+    };
+    assert_eq!(parallels(true), Ok(()));
+    assert_eq!(parallels(false), Err(GeometryError::BadCoordinates));
+}
+
+// ---------------------------------------------------------------------
+// Area and volume against the chordal tolerance
+// ---------------------------------------------------------------------
+
+/// How far `p` is inside the sphere of `radius` about the origin.
+fn inside_sphere(p: [f64; 3], radius: f64) -> f64 {
+    radius - (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt()
+}
+
+/// The points of a triangle furthest from a surface its corners lie on:
+/// its centroid and the middles of its edges.
+fn probes(p: [[f64; 3]; 3]) -> [[f64; 3]; 4] {
+    let mid = |a: [f64; 3], b: [f64; 3]| {
+        [
+            0.5 * (a[0] + b[0]),
+            0.5 * (a[1] + b[1]),
+            0.5 * (a[2] + b[2]),
+        ]
+    };
+    [
+        [
+            (p[0][0] + p[1][0] + p[2][0]) / 3.0,
+            (p[0][1] + p[1][1] + p[2][1]) / 3.0,
+            (p[0][2] + p[1][2] + p[2][2]) / 3.0,
+        ],
+        mid(p[0], p[1]),
+        mid(p[1], p[2]),
+        mid(p[2], p[0]),
+    ]
+}
+
+/// A chordal tolerance bounds the distance between mesh and surface,
+/// also where the surface curves both ways. Each parameter's step used
+/// to be given the whole tolerance, so an edge across both steps of a
+/// sphere or a torus (and the triangle under it) lay twice the tolerance
+/// inside — and a solid's volume was short by twice what the tolerance
+/// allows for. Sparse and dense rims alike.
+#[test]
+fn a_chordal_tolerance_bounds_surfaces_curved_both_ways() {
+    for tolerance in [1e-2, 2.5e-3, 6.25e-4] {
+        let sphere = Surface::sphere(Transform::IDENTITY, 1.0)
+            .unwrap()
+            .with_chordal_tolerance(tolerance, 0.5, 1.0);
+        for n in [8usize, 300, 5_000] {
+            for z0 in [0.0f64, 0.8, -0.6] {
+                let mut m = FaceMesher::new();
+                let rim = circle(&mut m, n, (1.0 - z0 * z0).sqrt(), z0);
+                m.add_planar_face(&reversed(&rim), &[]).unwrap();
+                let disc = m.triangle_count();
+                m.add_surface_face(&sphere, 1, &[rim], true).unwrap();
+                assert!(m.last_face().within_steps());
+                let pos = m.positions();
+                let deepest = m.triangles()[disc..]
+                    .iter()
+                    .flat_map(|t| probes(t.map(|i| pos[i as usize])))
+                    .map(|p| inside_sphere(p, 1.0))
+                    .fold(0.0, f64::max);
+                let case = format!("tolerance {tolerance}, cap above {z0}, {n} points");
+                assert!(
+                    deepest <= 1.001 * tolerance,
+                    "{case}: mesh {deepest} inside"
+                );
+                // The volume is short by at most the tolerance over the
+                // cap's area (never over: the mesh is inscribed).
+                let h = 1.0 - z0;
+                let (volume, area) = (PI * h * h * (3.0 - h) / 3.0, TAU * h);
+                let short = volume - m.finish().signed_volume();
+                assert!(
+                    (-1e-9..=tolerance * area).contains(&short),
+                    "{case}: volume short by {short} of {volume}"
+                );
+            }
+        }
+    }
+    // A quarter of the tolerance, a quarter of the error.
+    let short = |tolerance: f64, n: usize| -> f64 {
+        let sphere = Surface::sphere(Transform::IDENTITY, 1.0)
+            .unwrap()
+            .with_chordal_tolerance(tolerance, 0.5, 1.0);
+        let mut m = FaceMesher::new();
+        let rim = circle(&mut m, n, 1.0, 0.0);
+        m.add_planar_face(&reversed(&rim), &[]).unwrap();
+        m.add_surface_face(&sphere, 1, &[rim], true).unwrap();
+        TAU / 3.0 - m.finish().signed_volume()
+    };
+    for n in [5_000usize, 20_000] {
+        let (coarse, middle, fine) = (short(1e-2, n), short(2.5e-3, n), short(6.25e-4, n));
+        assert!(
+            coarse > 3.0 * middle && middle > 3.0 * fine && fine > 0.0,
+            "{n} points: short by {coarse}, {middle}, {fine}"
+        );
+    }
+
+    // A torus patch through the outer equator, where both curvatures
+    // bend the same way.
+    let (major, minor) = (3.0, 1.0);
+    for tolerance in [1e-2, 2.5e-3] {
+        let torus = Surface::torus(Transform::IDENTITY, major, minor)
+            .unwrap()
+            .with_chordal_tolerance(tolerance, 0.5, 1.0);
+        for k in [1usize, 400] {
+            let mut uv: Vec<[f64; 2]> = Vec::new();
+            for (from, to) in [
+                ([0.3, -0.9], [2.0, -0.9]),
+                ([2.0, -0.9], [2.0, 0.9]),
+                ([2.0, 0.9], [0.3, 0.9]),
+                ([0.3, 0.9], [0.3, -0.9]),
+            ] {
+                for i in 0..k {
+                    let t = i as f64 / k as f64;
+                    uv.push([
+                        from[0] + (to[0] - from[0]) * t,
+                        from[1] + (to[1] - from[1]) * t,
+                    ]);
+                }
+            }
+            let m = parameter_loops_face(&torus, std::slice::from_ref(&uv));
+            assert!(m.triangle_count() > 0);
+            let pos = m.positions();
+            let furthest = m
+                .triangles()
+                .iter()
+                .flat_map(|t| probes(t.map(|i| pos[i as usize])))
+                .map(|p| {
+                    let ring = (p[0] * p[0] + p[1] * p[1]).sqrt() - major;
+                    ((ring * ring + p[2] * p[2]).sqrt() - minor).abs()
+                })
+                .fold(0.0, f64::max);
+            assert!(
+                furthest <= 1.001 * tolerance,
+                "tolerance {tolerance}, {k} points a side: mesh {furthest} off the torus"
+            );
+        }
+    }
+}
+
+/// A band thinner than the sagitta of the edges along it, one side a
+/// single edge and the other finely sampled, has triangles leaning off
+/// the surface (up to 1 % too much area at the default steps). That
+/// goes with the chord error: with a tolerance below the band's height
+/// the area is the band's.
+#[test]
+fn thin_bands_converge_with_the_tolerance() {
+    // (surface, v per unit of height, exact area of u0..u1 × v0..v1).
+    let (u0, u1, v0) = (0.2, 1.7, 0.1);
+    type Area = fn(f64, f64, f64, f64) -> f64;
+    let cases: [(&str, Surface, f64, Area); 3] = [
+        ("cylinder", cylinder(), 1.0, |u0, u1, v0, v1| {
+            R * (u1 - u0) * (v1 - v0)
+        }),
+        (
+            "sphere",
+            Surface::sphere(Transform::IDENTITY, R).unwrap(),
+            1.0 / R,
+            |u0, u1, v0, v1| R * R * (u1 - u0) * (v1.sin() - v0.sin()),
+        ),
+        (
+            "torus",
+            Surface::torus(Transform::IDENTITY, R, 30.0).unwrap(),
+            1.0 / 30.0,
+            |u0, u1, v0, v1| 30.0 * (u1 - u0) * (R * (v1 - v0) + 30.0 * (v1.sin() - v0.sin())),
+        ),
+    ];
+    for (name, surface, per_unit, exact) in &cases {
+        // A band one unit tall on a surface of radius 100: the default
+        // steps' sagitta is 0.21.
+        let v1 = v0 + 1.0 * per_unit;
+        for (bottom, top) in [(1usize, 30usize), (1, 200), (3, 200), (1, 5000)] {
+            let mut uv: Vec<[f64; 2]> = Vec::new();
+            for i in 0..bottom {
+                uv.push([u0 + (u1 - u0) * i as f64 / bottom as f64, v0]);
+            }
+            uv.push([u1, v0]);
+            for i in 0..top {
+                uv.push([u1 - (u1 - u0) * i as f64 / top as f64, v1]);
+            }
+            uv.push([u0, v1]);
+            let want = exact(u0, u1, v0, v1);
+            let ratio = |surface: &Surface| -> f64 {
+                let m = parameter_loops_face(surface, std::slice::from_ref(&uv));
+                assert!(m.last_face().within_steps(), "{name} {bottom}/{top}");
+                mesher_area(&m) / want
+            };
+            let case = format!("{name}, sides of {bottom} and {top} edges");
+            let default = ratio(surface);
+            assert!((0.99..=1.02).contains(&default), "{case}: {default}");
+            // (A tolerance of 0.05 is a twentieth of the band's height.)
+            for (tolerance, most) in [(0.05, 0.002), (0.0125, 0.0006)] {
+                let fine = ratio(&surface.clone().with_chordal_tolerance(tolerance, 0.5, 0.0));
+                assert!(
+                    (fine - 1.0).abs() <= most,
+                    "{case}: area ratio {fine} at tolerance {tolerance} ({default} by default)"
+                );
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Cost per triangle, and bounding it
+// ---------------------------------------------------------------------
+
+/// Exact area of a polygon with straight edges in the parameters of a
+/// sphere of radius `r`, or of a torus (`minor` given).
+fn parameter_polygon_area(ring: &[[f64; 2]], r: f64, minor: Option<f64>) -> f64 {
+    // Green's theorem with the area element's antiderivative in `v`.
+    let mut sum = 0.0;
+    for i in 0..ring.len() {
+        let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
+        let (du, dv) = (b[0] - a[0], b[1] - a[1]);
+        // Mean of sin v along the edge.
+        let sine = if dv.abs() > 1e-12 {
+            (a[1].cos() - b[1].cos()) / dv
+        } else {
+            a[1].sin()
+        };
+        sum += du
+            * match minor {
+                None => r * r * sine,
+                Some(minor) => minor * (r * 0.5 * (a[1] + b[1]) + minor * sine),
+            };
+    }
+    sum.abs()
+}
+
+/// The comb of [`comb`] laid on a curved surface's parameters: teeth
+/// `scale` times as tall, pointing along `v`, the whole 3 rad long.
+fn parameter_comb(n: usize, scale: f64) -> Vec<[f64; 2]> {
+    let m = n - 2;
+    let mut ring: Vec<[f64; 2]> = (0..m)
+        .map(|i| {
+            let y = if i % 2 == 0 { 5.0 } else { 10.0 };
+            [0.1 + 3.0 * i as f64 / (m - 1) as f64, 0.01 * (scale * y)]
+        })
+        .collect();
+    ring.push([3.1, 0.01 * scale]);
+    ring.push([0.1, 0.01 * scale]);
+    ring.reverse();
+    ring
+}
+
+/// A boundary with teeth is long without being coarse. Counted by its
+/// length it passed for sparsely sampled, was triangulated as it stood
+/// and bisected: a 1 000-point comb on a sphere or a torus came to
+/// 19 000 triangles in 0.13 s (7 µs a triangle, most of it in re-pairing
+/// slivers), a 10 000-point one to 185 000 with 21 % (sphere) and 81 %
+/// (torus) too much area. They are swept now.
+#[test]
+fn toothed_boundaries_are_swept() {
+    let sphere = Surface::sphere(Transform::IDENTITY, R).unwrap();
+    let torus = Surface::torus(Transform::IDENTITY, R, 30.0).unwrap();
+    for (name, surface, minor) in [("sphere", &sphere, None), ("torus", &torus, Some(30.0))] {
+        // Teeth 0.05 rad (0.4 of a step) and 0.4 rad (3 steps) tall.
+        for (teeth, scale) in [("short", 1.0), ("tall", 8.0)] {
+            for n in [1_000usize, 10_000] {
+                let ring = parameter_comb(n, scale);
+                let m = parameter_loops_face(surface, std::slice::from_ref(&ring));
+                let case = format!("{name}, {n}-point comb with {teeth} teeth");
+                assert!(m.last_face().within_steps(), "{case}");
+                let ratio = mesher_area(&m) / parameter_polygon_area(&ring, R, minor);
+                assert!(
+                    (0.995..=1.002).contains(&ratio),
+                    "{case}: area ratio {ratio}"
+                );
+                let most = if scale > 1.0 { 12 * n } else { 2 * n };
+                assert!(
+                    m.triangle_count() <= most,
+                    "{case}: {} triangles",
+                    m.triangle_count()
+                );
+            }
+        }
+        // And at the cost of a smooth loop of as many points.
+        let comb = parameter_comb(1_000, 1.0);
+        let smooth = ring_about([1.6, 0.0], 0.6, 1_000, false);
+        let time = |ring: &Vec<[f64; 2]>| {
+            best_time(5, || {
+                parameter_loops_face(surface, std::slice::from_ref(ring));
+            })
+        };
+        let (toothed, plain) = (time(&comb), time(&smooth));
+        assert!(
+            toothed <= 12.0 * plain + 0.002,
+            "{name}: comb {toothed:.5} s, smooth loop {plain:.5} s"
+        );
+    }
+}
+
+/// Spikes longer than a step are bisected, as they must be to follow
+/// the surface: about 19 triangles a point for a star with spikes 4.6
+/// steps long. The mesh is then re-paired and its triangles standing on
+/// edge are mended; both used to stop on a large face (a million edge
+/// flips; 131 072 triangles looked at), leaving a 10 000-point star
+/// 0.6 % over on a cylinder, 0.9 % on a sphere and 3.6 % on a torus.
+#[test]
+fn large_spiked_faces_are_mended() {
+    let n = 10_000;
+    let star = star_about([1.2, 0.0], 1.0, n, false);
+    let cyl = cylinder().with_param_steps(Some(TAU / 48.0), None);
+    let flat: Vec<[f64; 2]> = star.iter().map(|p| [p[0] * R, p[1] * R]).collect();
+    let (r, _, area) = cylinder_face(&cyl, std::slice::from_ref(&flat));
+    r.unwrap();
+    let ratio = area / ring_area(&flat);
+    assert!(
+        (0.999..=1.0005).contains(&ratio),
+        "cylinder: area ratio {ratio}"
+    );
+
+    let sphere = Surface::sphere(Transform::IDENTITY, R).unwrap();
+    let torus = Surface::torus(Transform::IDENTITY, R, 30.0).unwrap();
+    for (name, surface, minor) in [("sphere", &sphere, None), ("torus", &torus, Some(30.0))] {
+        let m = parameter_loops_face(surface, std::slice::from_ref(&star));
+        assert!(m.last_face().within_steps(), "{name}");
+        let ratio = mesher_area(&m) / parameter_polygon_area(&star, R, minor);
+        assert!(
+            (0.997..=1.006).contains(&ratio),
+            "{name}: area ratio {ratio}"
+        );
+    }
+}
+
+/// What a face may cost is the caller's to bound: refinement stops at
+/// `FaceLimits::max_triangles`, and `last_face` tells whether it got to
+/// the surface's steps.
+#[test]
+fn a_face_is_refined_within_the_callers_limit() {
+    let torus = Surface::torus(Transform::IDENTITY, R, 30.0).unwrap();
+    let n = 10_000;
+    let star = star_about([1.2, 0.0], 1.0, n, false);
+    let mesh = |limits: Option<FaceLimits>| -> (FaceMesher, f64) {
+        let mut m = FaceMesher::new();
+        if let Some(limits) = limits {
+            m.set_face_limits(limits);
+        }
+        let ids: Vec<u32> = star
+            .iter()
+            .map(|&p| m.add_vertex(torus.point_at(p)))
+            .collect();
+        let loops = [ids];
+        let mut triangles = 0;
+        let time = best_time(3, || {
+            let start = m.triangle_count();
+            m.add_surface_face(&torus, 1, &loops, true).unwrap();
+            triangles = m.last_face().triangles();
+            assert_eq!(m.triangle_count() - start, triangles);
+            m.truncate(start);
+        });
+        m.add_surface_face(&torus, 1, &loops, true).unwrap();
+        (m, time)
+    };
+    assert_eq!(FaceMesher::new().face_limits(), FaceLimits::new());
+    assert_eq!(FaceLimits::default().max_triangles(), 200_000);
+    let (whole, whole_time) = mesh(None);
+    assert!(whole.last_face().within_steps());
+    assert!(whole.last_face().triangles() > 15 * n);
+    // A limit below what the face needs: it is meshed, over all its
+    // boundary points, to a small multiple of the limit (or of the
+    // boundary, when that is larger) at most.
+    for limit in [0usize, 20_000, 50_000] {
+        let (cut, time) = mesh(Some(FaceLimits::new().with_max_triangles(limit)));
+        let report = cut.last_face();
+        assert!(!report.within_steps(), "limit {limit}");
+        assert!(report.triangles() >= n - 2, "limit {limit}: {report:?}");
+        assert!(
+            report.triangles() <= 8 * limit.max(n + n / 4) + 1024,
+            "limit {limit}: {report:?}"
+        );
+        // And in less time than the whole refinement.
+        assert!(
+            time <= 0.8 * whole_time + 0.002,
+            "limit {limit}: {time:.4} s, unlimited {whole_time:.4} s"
+        );
+    }
+    // A limit above it changes nothing.
+    let (roomy, _) = mesh(Some(FaceLimits::new().with_max_triangles(5_000_000)));
+    assert_eq!(roomy.triangles(), whole.triangles());
+    assert_eq!(roomy.last_face(), whole.last_face());
+
+    // A face the default limit cuts short says so, and is whole under a
+    // limit that fits it: 60 000 points of teeth three steps tall.
+    let sphere = Surface::sphere(Transform::IDENTITY, R).unwrap();
+    let comb = parameter_comb(60_000, 8.0);
+    let want = parameter_polygon_area(&comb, R, None);
+    let short = parameter_loops_face(&sphere, std::slice::from_ref(&comb));
+    assert!(!short.last_face().within_steps());
+    let mut m = FaceMesher::new();
+    m.set_face_limits(FaceLimits::new().with_max_triangles(2_000_000));
+    let ids: Vec<u32> = comb
+        .iter()
+        .map(|&p| m.add_vertex(sphere.point_at(p)))
+        .collect();
+    m.add_surface_face(&sphere, 1, &[ids], true).unwrap();
+    assert!(m.last_face().within_steps(), "{:?}", m.last_face());
+    let ratio = mesher_area(&m) / want;
+    assert!((0.995..=1.002).contains(&ratio), "area ratio {ratio}");
+
+    // Plane faces and refused faces report too.
+    let mut m = FaceMesher::new();
+    let ring = circle(&mut m, 12, 1.0, 0.0);
+    m.add_planar_face(&ring, &[]).unwrap();
+    assert_eq!(m.last_face().triangles(), 10);
+    assert!(m.last_face().within_steps());
+    assert!(m.add_planar_face(&ring[..2], &[]).is_err());
+    assert_eq!(m.last_face().triangles(), 0);
+    assert!(!m.last_face().within_steps());
 }
