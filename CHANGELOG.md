@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.0.7](https://github.com/OxideAV/oxideav-ifc/compare/v0.0.6...v0.0.7) - 2026-12-26
+
+### Other
+
+- README and CHANGELOG for the face mesher's cost, area and validity rules
+- face mesher on loops that bound no region and on dense or uneven curved boundaries
+- curved faces in O(n log n) whether meshed or refused; dense and uneven boundaries keep their area
+- refuse plane loops that bound no region, at the cost of a valid one
+
 ### Fixed
 
 - Refusing a curved face costs what meshing one does. A loop that crosses itself and wanders over many periods (random points on a cylinder, cone, sphere or torus) was clipped once per period copy over all its edges, its pieces joined and its holes placed by scanning everything for each: 0.08 s at 20 000 points, 1.7 s at 100 000, 20 s at 400 000. Each copy now looks only at the edges that reach it, the joins are looked up in sorted lists, and the holes are placed through an index of the pieces' edges: 0.007 s, 0.03 s and 0.16 s. Meshing a valid loop of 120 000 points takes 0.03 s.
