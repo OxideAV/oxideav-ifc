@@ -213,10 +213,14 @@ println!("{} verts, {} tris", mesh.vertex_count(), mesh.triangle_count());
   face lies on their left (`SameSense` FALSE reverses them: the outward
   normal is then `−(∂S/∂u × ∂S/∂v)`), clipped — with their period
   images — to one fundamental rectangle whose perimeter supplies the
-  seam / pole edges, ear-clipped hole-aware, and refined by midpoint
+  seam / pole edges, triangulated hole-aware, and refined by midpoint
   subdivision to the circle density (angular parameters) or 1/24 of
-  the knot domain (B-spline) — points inserted on a boundary chord
-  stay on the 3-D chord, all others are evaluated on the surface.
+  the knot domain (B-spline) — every inserted point is evaluated on
+  the surface, one on a boundary chord being shared with the face on
+  the chord's other side. A boundary sampled much more finely than
+  that density is triangulated by a sweep along the curved parameter
+  instead, so its triangles do not turn into slivers lying along the
+  curvature.
   Period images and sphere poles weld to single mesh vertices, and
   every chord point is registered with the Brep so the neighbouring
   face's triangles are re-split along the same chord (no T-junctions):
@@ -907,7 +911,13 @@ other ISO 10303 readers (the STEP AP203 / AP214 / AP242 reader
   `add_surface_face` (boundary loops inverted into parameter space,
   clipped to the fundamental domain, triangulated and refined),
   `add_parameter_face`; faces sharing boundary vertex ids come out
-  watertight, `finish` repairs the refinement's T-junctions.
+  watertight, `finish` repairs the refinement's T-junctions. A face
+  costs `O(n log n)` in its boundary points whether it is meshed or
+  refused, and the mesh area of a curved face stays within the chord
+  error of the steps however finely or unevenly its loops are sampled
+  (30 000 points on a cylinder: 7 ms, n − 2 triangles). Loops that
+  bound no region are an error: a loop crossing itself, a hole outside
+  the outer loop or across it, overlapping holes.
 * `triangulate_polygon` — triangulation of a 2-D polygon with holes in
   `O(n log n)` for any shape: constrained Delaunay wherever that takes
   linear time (every ordinary face), a sweep-line triangulation with
@@ -915,10 +925,12 @@ other ISO 10303 readers (the STEP AP203 / AP214 / AP242 reader
   circles of hundreds of thousands of vertices; rings that touch at a
   vertex, inside an edge or along an edge). A simple ring of `n`
   vertices with `h` holes gives `n − 2 + 2·h` counter-clockwise
-  triangles over the input indices. Ear clipping with hole bridges
-  remains for self-crossing rings of up to 1024 points; larger ones are
-  an error. `FaceMesher::add_planar_face` goes through the same path,
-  so a planar face needs no size limit on the caller's side.
+  triangles over the input indices. A result is accepted only when its
+  triangles add up to the largest ring's area minus the others', so
+  rings that bound no region (a ring crossing itself, a hole outside
+  the outer ring, overlapping holes) are an error of any size, at the
+  cost of a valid input. `FaceMesher::add_planar_face` goes through the
+  same path, so a planar face needs no size limit on the caller's side.
 
 ## Cargo features
 
