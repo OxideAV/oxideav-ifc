@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.0.6](https://github.com/OxideAV/oxideav-ifc/compare/v0.0.5...v0.0.6) - 2026-12-26
+
+### Other
+
+- triangulation wording in the module docs; README table corrections
+- triangulate target; README and CHANGELOG for the triangulator
+- O(n log n) polygon triangulation for any loop shape
+- generated planar loops and a triangulation timing harness
+
 ### Fixed
 
 - Polygon triangulation is `O(n log n)` for every loop shape. The constrained Delaunay construction was quadratic on comb-shaped loops and on large cocircular point sets (64 000-vertex comb 9.1 s, 200 000-vertex square-toothed comb 117 s, 200 000-gon 37 s, a 200 000-vertex saw-tooth comb not finished after 55 minutes); those now take 0.06 s, 0.20 s, 0.05 s and 0.21 s. `kernel::triangulate_polygon`, `FaceMesher::add_planar_face` and every tessellator that triangulates a face or a profile cap go through the same path, so callers no longer need to bound loop sizes to stay responsive.
