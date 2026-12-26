@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.0.8](https://github.com/OxideAV/oxideav-ifc/compare/v0.0.7...v0.0.8) - 2026-12-26
+
+### Other
+
+- README and CHANGELOG for the face mesher's validity rules, tolerance bound and face limits
+- face mesher on crossing holes, rings, tolerance, toothed loops and face limits
+- curved faces refuse overlapping loops, meter refinement, honour the tolerance both ways
+
 ### Fixed
 
 - A hole that crosses the outer loop of a curved face is refused. One that stuck out past the side of the outer loop where the seam is put was cut by the seam and came back as a region of its own — the whole surface but the hole — and the outer loop was meshed on top of it: 1 024 boundary points gave 95 000 triangles on a sphere (0.13 s) and 184 000 on a torus (0.39 s), with the area of nearly the whole surface; a cylinder accepted such a hole too. Whether another loop lay inside that region was asked of three of its vertices only. The pieces a face is cut into are now filled together (even-odd, the sweep-line triangulator) and must add up to the pieces' own areas, the test plane faces already had: `GeometryError::BadCoordinates` in 0.24 ms, where meshing the same loops with the hole inside takes 1.2 ms (sphere) and 2.9 ms (torus). 65 000 points are refused in 0.04 s.
